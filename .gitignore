@@ -1,0 +1,5 @@
+/.toolchain/
+/bin/
+/bin_v2/
+/build-check/
+/.zig-cache/

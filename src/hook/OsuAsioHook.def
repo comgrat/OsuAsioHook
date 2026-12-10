@@ -1,0 +1,11 @@
+LIBRARY OsuAsioHook
+EXPORTS
+    OsuAsio_GetHookedBassCount
+    OsuAsio_GetHookedBassFxCount
+    OsuAsio_IsAsioRunning
+    OsuAsio_TriggerTestTone
+    OsuAsio_OpenControlPanel
+    OsuAsio_ProbeDriver
+    OsuAsio_StandaloneTestChime
+    OsuAsio_StandaloneControlPanel
+    OsuAsio_QueryDriverCaps
