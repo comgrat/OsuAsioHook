@@ -12,6 +12,7 @@ $bin = if ($OutputDirectory) { [IO.Path]::GetFullPath($OutputDirectory) } else {
 
 New-Item -ItemType Directory -Force -Path $bin, (Join-Path $bin "assets") | Out-Null
 Copy-Item (Join-Path $root "assets\*") (Join-Path $bin "assets\") -Force
+Copy-Item (Join-Path $root "LICENSE") $bin -Force
 
 Write-Host "[1/3] Building 32-bit native OsuAsioHook.dll..." -ForegroundColor Cyan
 & $zig c++ -target x86-windows-gnu -shared -O2 -std=c++17 -Wall -Wextra `

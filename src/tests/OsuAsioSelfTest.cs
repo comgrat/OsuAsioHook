@@ -411,6 +411,7 @@ namespace OsuAsioSelfTest
             Assert(BASS_ChannelIsActive(spinCh) == 0, "Looping spinner stops cleanly (active==0)");
 
             CheckPlaybackBoundaries(tempo);
+            CheckDevicePlayback(tempo, spinSample);
 
             // Cleanup
             BASS_ChannelStop(tempo);
@@ -419,9 +420,12 @@ namespace OsuAsioSelfTest
             BASS_StreamFree(dec);
             BASS_SampleFree(spinSample);
             BASS_SampleFree(hs);
+            CheckPushStream();
             CheckStreamCapacity();
             Assert(BASS_Free(), "BASS_Free() releases ASIO cleanly");
             Assert(!OsuAsio_IsAsioRunning(), "ASIO driver stopped after BASS_Free()");
+            Assert(!BASS_Pause() && BASS_ErrorGetCode() == 8 && !BASS_Stop() && BASS_ErrorGetCode() == 8 &&
+                !BASS_Start() && BASS_ErrorGetCode() == 8, "Device controls require BASS_Init");
 
             GC.KeepAlive(procs);
             CheckIpcAndCleanup();
