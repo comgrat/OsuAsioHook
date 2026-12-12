@@ -5,10 +5,14 @@
 ## 快速使用
 
 1. 从 [Releases](https://github.com/comgrat/OsuAsioHook/releases) 下载 Windows x86 压缩包，完整解压后运行 `OsuAsioControl.exe`。
-2. 在左侧下拉框选择你的 32-bit ASIO 驱动（例如 `TOPPING Pro USB Audio Device` 或 `Realtek ASIO`，留空 `Auto` 则优先自动选择独立 USB DAC ASIO 驱动，失败自动回退）。
-3. 可先点击 **Test ASIO Chime / 试音检测** 验证硬件直出声音、采样率、缓冲和延迟，也可点击 **Driver Control Panel** 打开声卡驱动面板调整缓冲大小。
-4. 点击 **LAUNCH osu!stable WITH ASIO**：启动器会以 `CREATE_SUSPENDED` 方式启动 `osu!.exe`，在游戏调用 `BASS_Init` 之前完成 `OsuAsioHook.dll` 注入，全程不修改任何游戏磁盘文件（`osu!.exe` / `bass.dll` / `bass_fx.dll` MD5 保持 100% 原样）。
-5. 游戏运行期间，右侧混音增益、音乐/音效微调、延迟偏移补偿、柔限幅器和三次插值重采样均可**热生效（无需重启游戏）**。
+2. 在右侧 **ASIO 设备** 中选择 32 位驱动。自动选择会优先尝试独立 USB 声卡。选择采样率和缓冲大小，点击 **应用设置**。缓冲大小也可手动输入 4 到 4096 之间的采样数。
+3. 点击 **试音** 检查声音及延迟。需要调整声卡参数时，点击 **驱动面板**。
+4. 开启左侧的 **自动连接 osu!** 后，照常启动游戏即可。也可以点击 **启动 osu!stable**，或在游戏运行时点击 **连接 osu!stable**。
+5. 在 osu! 内调整音量和全局偏移。面板忽略旧配置中的额外增益和手动时钟偏移，保留自动延迟补偿、柔限幅器与重采样的原有设置。点击 **实时监测** 中的 **详情** 查看采样格式、各路峰值和播放进度。
+6. 点击右上角的月亮切换到深色模式，点击太阳恢复浅色。面板会记住选择。切换主题不会重启音频流或应用正在编辑的设备设置。
+
+![浅色模式预览，设备信息为模拟值](docs/control-panel.png)
+![深色模式预览，设备信息为模拟值](docs/control-panel-dark.png)
 
 > 注意：任何通过进程内存 Hook 拦截 `bass.dll` 的工具均属于第三方底层音频插件。建议先在离线模式或本地谱面下验证延迟与音效表现；如需排位联机请自行评估官方第三方插件策略。
 
@@ -50,13 +54,12 @@ OsuAsioHook\
 ├── bin\
 │   ├── OsuAsioControl.exe      # 独立控制面板 & 启动注入器 (32-bit)
 │   ├── OsuAsioHook.dll         # 原生 C++ ASIO Hook 引擎 (32-bit, 无外部依赖)
-│   ├── OsuAsioSelfTest.exe     # 真实 bass.dll + bass_fx.dll 集成测试程序
-│   └── assets\                 # 过渡版 UI 图标与横幅图像
+│   └── OsuAsioSelfTest.exe     # 真实 bass.dll + bass_fx.dll 集成测试程序
 ├── src\
 │   ├── hook\                   # C++17 核心 Hook / ASIO COM / 无锁混音器源码
 │   ├── ui\                     # C# WinForms 控制面板 & 注入器源码
 │   └── tests\                  # 自动化集成测试源码
-├── assets\                     # 图像源文件
+├── assets\                     # 构建时嵌入控制面板的图标与角色插画
 ├── .toolchain\                 # 便携式 Zig 0.14.0 C++ 编译链
 └── build.ps1                   # 一键重新编译脚本
 ```

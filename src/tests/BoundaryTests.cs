@@ -1,4 +1,5 @@
 using System;
+using System.IO;
 using System.IO.MemoryMappedFiles;
 using System.Runtime.InteropServices;
 using System.Threading;
@@ -141,9 +142,56 @@ namespace OsuAsioSelfTest
             foreach (uint handle in handles) if (handle != 0) BASS_StreamFree(handle);
         }
 
+        static void CheckPanelSettings(string name)
+        {
+            string path = Path.GetTempFileName();
+            try
+            {
+                File.WriteAllText(path, "[ASIO]\r\nBufferSize=128\r\n[Audio]\r\n" +
+                    "MasterVolume=0\r\nMusicVolumeTrim=0.5\r\nHitsoundVolumeTrim=1.5\r\n" +
+                    "LatencyCompensationMs=-2.5\r\nAutoCompensateLatency=0\r\nEnableSoftLimiter=0\r\nResamplerQuality=0\r\n");
+                using (var client = new SharedIpcClient(path, name, name + "_event"))
+                {
+                    var cfg = client.LoadIni("");
+                    Assert(!cfg.DarkMode, "Old settings default to light mode");
+                    client.PushConfig(cfg);
+                    var state = client.ReadState();
+                    Assert(state.masterVolume == 1f && state.musicVolumeTrim == 1f &&
+                        state.hitsoundVolumeTrim == 1f && state.latencyCompensationMs == 0f,
+                        "Legacy panel gains and offset leave in-game settings unchanged");
+
+                    client.SaveDarkMode(true);
+                    var dark = client.LoadIni("");
+                    var unchanged = File.ReadAllLines(path);
+                    Assert(dark.DarkMode && Array.IndexOf(unchanged, "MasterVolume=0") >= 0 &&
+                        Array.IndexOf(unchanged, "LatencyCompensationMs=-2.5") >= 0,
+                        "Saving dark mode alone preserves existing audio settings");
+                    client.SaveDarkMode(false);
+                    var afterTheme = client.ReadState();
+                    Assert(!client.LoadIni("").DarkMode && afterTheme.configSeq == state.configSeq &&
+                        afterTheme.commandFlags == 0, "Restoring light mode leaves the audio engine alone");
+
+                    cfg.DarkMode = true;
+                    client.SaveIni(cfg);
+                    var saved = File.ReadAllLines(path);
+                    Assert(Array.IndexOf(saved, "MasterVolume=1.000") >= 0 &&
+                        Array.IndexOf(saved, "MusicVolumeTrim=1.000") >= 0 &&
+                        Array.IndexOf(saved, "HitsoundVolumeTrim=1.000") >= 0 &&
+                        Array.IndexOf(saved, "LatencyCompensationMs=0.00") >= 0,
+                        "INI stores unity gain and zero offset for native readers");
+                    var restored = client.LoadIni("");
+                    Assert(restored.DarkMode && restored.BufferSize == 128 && !restored.AutoCompensateLatency &&
+                        !restored.EnableSoftLimiter && restored.ResamplerQuality == 0,
+                        "Full save preserves theme, ASIO and processing preferences");
+                }
+            }
+            finally { File.Delete(path); }
+        }
+
         static unsafe void CheckIpcAndCleanup()
         {
             string name = @"Local\OsuAsioTest_" + Guid.NewGuid().ToString("N");
+            CheckPanelSettings(name + "_ini");
             using (var client = new SharedIpcClient("", name, name + "_event"))
             using (var map = MemoryMappedFile.OpenExisting(name))
             using (var view = map.CreateViewAccessor())

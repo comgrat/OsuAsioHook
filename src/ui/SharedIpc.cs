@@ -77,6 +77,7 @@ namespace OsuAsioControl
     {
         public string OsuExePath = "";
         public bool AutoWatchProcess = true;
+        public bool DarkMode = false;
         public string DriverName = "";
         public int SampleRate = 0;
         public int BufferSize = -1; // -1 = Hardware Minimum, 0 = Driver Preferred, >0 = Exact samples
@@ -220,18 +221,22 @@ namespace OsuAsioControl
 
             cfg.OsuExePath = ReadIniStr("General", "OsuExePath", defaultOsuPath);
             cfg.AutoWatchProcess = ReadIniInt("General", "AutoWatchProcess", 1) != 0;
+            cfg.DarkMode = ReadIniInt("General", "DarkMode", 0) != 0;
             cfg.DriverName = ReadIniStr("ASIO", "DriverName", "");
             cfg.SampleRate = ReadIniInt("ASIO", "SampleRate", 0);
             cfg.BufferSize = ReadIniInt("ASIO", "BufferSize", -1);
             cfg.OutputChannelOffset = ReadIniInt("ASIO", "OutputChannelOffset", 0);
-            cfg.MasterVolume = ReadIniFloat("Audio", "MasterVolume", 1.0f);
-            cfg.MusicVolumeTrim = ReadIniFloat("Audio", "MusicVolumeTrim", 1.0f);
-            cfg.HitsoundVolumeTrim = ReadIniFloat("Audio", "HitsoundVolumeTrim", 1.0f);
-            cfg.LatencyCompensationMs = ReadIniFloat("Audio", "LatencyCompensationMs", 0.0f);
+            // osu! controls volume and manual offset. Ignore old panel gains and offsets.
+            // SaveIni writes these defaults back for native readers of the same file.
             cfg.AutoCompensateLatency = ReadIniInt("Audio", "AutoCompensateLatency", 1) != 0;
             cfg.EnableSoftLimiter = ReadIniInt("Audio", "EnableSoftLimiter", 1) != 0;
             cfg.ResamplerQuality = ReadIniInt("Audio", "ResamplerQuality", 1);
             return cfg;
+        }
+
+        public void SaveDarkMode(bool dark)
+        {
+            WritePrivateProfileStringA("General", "DarkMode", dark ? "1" : "0", _iniPath);
         }
 
         public void SaveIni(UserConfig cfg)
@@ -239,6 +244,7 @@ namespace OsuAsioControl
             var inv = System.Globalization.CultureInfo.InvariantCulture;
             WritePrivateProfileStringA("General", "OsuExePath", cfg.OsuExePath ?? "", _iniPath);
             WritePrivateProfileStringA("General", "AutoWatchProcess", cfg.AutoWatchProcess ? "1" : "0", _iniPath);
+            SaveDarkMode(cfg.DarkMode);
             WritePrivateProfileStringA("ASIO", "DriverName", cfg.DriverName ?? "", _iniPath);
             WritePrivateProfileStringA("ASIO", "SampleRate", cfg.SampleRate.ToString(inv), _iniPath);
             WritePrivateProfileStringA("ASIO", "BufferSize", cfg.BufferSize.ToString(inv), _iniPath);
@@ -264,13 +270,6 @@ namespace OsuAsioControl
             string s = ReadIniStr(sec, key, "");
             int v;
             return int.TryParse(s, out v) ? v : def;
-        }
-
-        private float ReadIniFloat(string sec, string key, float def)
-        {
-            string s = ReadIniStr(sec, key, "");
-            float v;
-            return float.TryParse(s, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out v) ? v : def;
         }
 
         public void Dispose()

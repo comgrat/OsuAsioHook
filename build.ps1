@@ -10,8 +10,7 @@ $zig = Join-Path $root ".toolchain\zig-windows-x86_64-0.14.0\zig.exe"
 $csc = "C:\Windows\Microsoft.NET\Framework\v4.0.30319\csc.exe"
 $bin = if ($OutputDirectory) { [IO.Path]::GetFullPath($OutputDirectory) } else { Join-Path $root "bin" }
 
-New-Item -ItemType Directory -Force -Path $bin, (Join-Path $bin "assets") | Out-Null
-Copy-Item (Join-Path $root "assets\*") (Join-Path $bin "assets\") -Force
+New-Item -ItemType Directory -Force -Path $bin | Out-Null
 Copy-Item (Join-Path $root "LICENSE") $bin -Force
 
 Write-Host "[1/3] Building 32-bit native OsuAsioHook.dll..." -ForegroundColor Cyan
@@ -28,15 +27,20 @@ Write-Host "[1/3] Building 32-bit native OsuAsioHook.dll..." -ForegroundColor Cy
 if ($LASTEXITCODE -ne 0) { throw "OsuAsioHook.dll build failed!" }
 
 Write-Host "[2/3] Building standalone UI launcher OsuAsioControl.exe..." -ForegroundColor Cyan
-& $csc /nologo /target:winexe /platform:x86 /optimize+ /unsafe+ `
-    ("/win32icon:" + (Join-Path $root "assets\app_logo.ico")) `
+& $csc /nologo /target:winexe /platform:x86 /optimize+ /unsafe+ /codepage:65001 `
+    ("/win32icon:" + (Join-Path $root "assets\bridge.ico")) `
+    ("/resource:" + (Join-Path $root "assets\mascot.png") + ",mascot.png") `
     ("/out:" + (Join-Path $bin "OsuAsioControl.exe")) `
     /r:System.dll /r:System.Drawing.dll /r:System.Windows.Forms.dll /r:System.Core.dll `
     (Join-Path $root "src\ui\Program.cs") `
     (Join-Path $root "src\ui\SharedIpc.cs") `
     (Join-Path $root "src\ui\AsioRegistry.cs") `
     (Join-Path $root "src\ui\OsuInjector.cs") `
-    (Join-Path $root "src\ui\AudioMeterControl.cs") `
+    (Join-Path $root "src\ui\Artwork.cs") `
+    (Join-Path $root "src\ui\Theme.cs") `
+    (Join-Path $root "src\ui\Fields.cs") `
+    (Join-Path $root "src\ui\OutputMonitor.cs") `
+    (Join-Path $root "src\ui\Layout.cs") `
     (Join-Path $root "src\ui\MainForm.cs")
 if ($LASTEXITCODE -ne 0) { throw "OsuAsioControl.exe build failed!" }
 
