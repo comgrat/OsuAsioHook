@@ -154,6 +154,7 @@ private:
     std::atomic<bool> running_{false};
     std::atomic<double> sampleRate_{44100.0};
     std::atomic<long> bufferSize_{256};
+    std::atomic<long> inputLatency_{0};
     std::atomic<long> outputLatency_{256};
     std::atomic<uint64_t> callbackCount_{0};
     std::atomic<uint32_t> xrunCount_{0};

@@ -60,3 +60,9 @@ OsuAsioHook\
 ├── .toolchain\                 # 便携式 Zig 0.14.0 C++ 编译链
 └── build.ps1                   # 一键重新编译脚本
 ```
+
+## 开源许可
+
+本项目的原创代码采用 [MIT 许可证](LICENSE)，版权归 comgrat 所有。分发时请保留版权声明和许可全文，Windows 发布包中也附有 `LICENSE`。
+
+osu!stable、BASS、BASS_FX 和 ASIO 驱动由各自的权利人提供，适用各自的许可条款。发布包不包含游戏、`bass.dll`、`bass_fx.dll` 或声卡驱动。

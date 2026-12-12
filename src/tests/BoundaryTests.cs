@@ -9,6 +9,79 @@ namespace OsuAsioSelfTest
     partial class Program
     {
         [DllImport("bass.dll", CallingConvention = CallingConvention.StdCall)]
+        static extern bool BASS_Pause();
+        [DllImport("bass.dll", CallingConvention = CallingConvention.StdCall)]
+        static extern bool BASS_Start();
+        [DllImport("bass.dll", CallingConvention = CallingConvention.StdCall)]
+        static extern bool BASS_Stop();
+        [DllImport("bass.dll", CallingConvention = CallingConvention.StdCall)]
+        static extern uint BASS_StreamPutData(uint handle, short[] buffer, uint length);
+
+        static void CheckDevicePlayback(uint music, uint sample)
+        {
+            uint voice = BASS_SampleGetChannel(sample, false);
+            BASS_ChannelSetAttribute(voice, 2, 0.0f);
+            Assert(!BASS_ChannelSetAttribute(voice, 1, float.NaN) && BASS_ErrorGetCode() == 20 &&
+                !BASS_ChannelSetAttribute(music, 2, float.PositiveInfinity) && BASS_ErrorGetCode() == 20,
+                "Non-finite attributes report BASS_ERROR_ILLPARAM on samples and music");
+            BASS_ChannelPlay(voice, true);
+            // Reserve enough space even if a previous build treats the reserved FFT code as valid.
+            float[] guard = new float[32768];
+            guard[0] = -1;
+            uint result = BASS_ChannelGetData(voice, guard, 0x80000008u);
+            Assert(result == uint.MaxValue && BASS_ErrorGetCode() == 20 && guard[0] == -1,
+                "Invalid sample FFT size is rejected before writing");
+            result = BASS_ChannelGetData(music, guard, 0x80000008u);
+            Assert(result == uint.MaxValue && BASS_ErrorGetCode() == 20 && guard[0] == -1,
+                "Invalid stream FFT size is rejected before writing");
+            BASS_ChannelPlay(music, false);
+            Thread.Sleep(100);
+            double before = BASS_ChannelBytes2Seconds(music, BASS_ChannelGetPosition(music, 0));
+            Assert(BASS_Pause() && BASS_ChannelIsActive(music) == 4 && BASS_ChannelIsActive(voice) == 4,
+                "Device pause reports PAUSED_DEVICE on playing music and samples");
+            ulong frozen = BASS_ChannelGetPosition(music, 0);
+            Thread.Sleep(100);
+            double paused = BASS_ChannelBytes2Seconds(music, frozen);
+            Assert(frozen == BASS_ChannelGetPosition(music, 0) && Math.Abs(paused - before) < 0.03,
+                "Device pause freezes the current position");
+            bool started = BASS_Start();
+            double resumed = BASS_ChannelBytes2Seconds(music, BASS_ChannelGetPosition(music, 0));
+            Assert(started && BASS_ChannelIsActive(music) == 1 && BASS_ChannelIsActive(voice) == 1 &&
+                Math.Abs(resumed - paused) < 0.03, "Device resume does not count paused time");
+            BASS_Pause();
+            bool stopped = BASS_Stop();
+            started = BASS_Start();
+            Assert(stopped && started && BASS_ChannelIsActive(music) == 0 && BASS_ChannelIsActive(voice) == 0,
+                "Device stop prevents paused channels from resuming on start");
+        }
+
+        static void CheckPushStream()
+        {
+            uint stream = BASS_StreamCreate(44100, 1, 0, new IntPtr(-1), IntPtr.Zero);
+            Assert(stream != 0 && BASS_ChannelSetAttribute(stream, 2, 0) && BASS_ChannelPlay(stream, false),
+                "Start a muted mono push stream with no input");
+            Thread.Sleep(40);
+            Assert(BASS_ChannelIsActive(stream) == 2, "Empty BASS push stream reports STALLED");
+
+            short[] samples = new short[8820];
+            for (int i = 0; i < samples.Length; ++i) samples[i] = 1024;
+            uint queued = BASS_StreamPutData(stream, samples, (uint)samples.Length * 2);
+            for (int i = 0; i < 100 && BASS_ChannelGetLevel(stream) == 0; ++i) Thread.Sleep(5);
+            float[] mono = { -1, -1 };
+            uint bytes = BASS_ChannelGetData(stream, mono, 0x40000004u);
+            Assert(queued != uint.MaxValue && BASS_ChannelIsActive(stream) == 1 &&
+                bytes == 4 && Math.Abs(mono[0] - 0.03125f) < 0.001f && mono[1] == -1,
+                "Push data resumes playback and exposes one complete mono float frame");
+            for (int i = 0; i < 100 && BASS_ChannelIsActive(stream) == 1; ++i) Thread.Sleep(5);
+            Thread.Sleep(20);
+            ulong pos = BASS_ChannelGetPosition(stream, 0);
+            Thread.Sleep(80);
+            Assert(BASS_ChannelIsActive(stream) == 2 && pos == BASS_ChannelGetPosition(stream, 0),
+                "Position freezes when the push stream runs out of input");
+            BASS_StreamFree(stream);
+        }
+
+        [DllImport("bass.dll", CallingConvention = CallingConvention.StdCall)]
         static extern bool BASS_ChannelGetLevelEx(uint h, [In, Out] float[] levels, float seconds, uint flags);
 
         [DllImport("bass.dll", CallingConvention = CallingConvention.StdCall)]

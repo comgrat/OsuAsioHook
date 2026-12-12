@@ -196,6 +196,7 @@ static int WINAPI Hook_BASS_ErrorGetCode(void) {
 static BOOL WINAPI Hook_BASS_Start(void) {
     auto& ctl = HookController::Instance();
     if (tls_internalBassDepth > 0) return ctl.RealBass().Start();
+    if (!ctl.IsBassInitialized()) { SetVirtualError(BASS_ERROR_INIT); return FALSE; }
     SetVirtualError(BASS_OK);
     ctl.Mixer().SetGlobalPaused(false);
     return TRUE;
@@ -204,14 +205,16 @@ static BOOL WINAPI Hook_BASS_Start(void) {
 static BOOL WINAPI Hook_BASS_Stop(void) {
     auto& ctl = HookController::Instance();
     if (tls_internalBassDepth > 0) return ctl.RealBass().Stop();
+    if (!ctl.IsBassInitialized()) { SetVirtualError(BASS_ERROR_INIT); return FALSE; }
+    ctl.Mixer().StopAllChannels();
     SetVirtualError(BASS_OK);
-    ctl.Mixer().SetGlobalPaused(true);
     return TRUE;
 }
 
 static BOOL WINAPI Hook_BASS_Pause(void) {
     auto& ctl = HookController::Instance();
     if (tls_internalBassDepth > 0) return ctl.RealBass().Pause();
+    if (!ctl.IsBassInitialized()) { SetVirtualError(BASS_ERROR_INIT); return FALSE; }
     SetVirtualError(BASS_OK);
     ctl.Mixer().SetGlobalPaused(true);
     return TRUE;
@@ -232,6 +235,7 @@ static float WINAPI Hook_BASS_GetVolume(void) {
 static BOOL WINAPI Hook_BASS_SetVolume(float volume) {
     auto& ctl = HookController::Instance();
     if (tls_internalBassDepth > 0) return ctl.RealBass().SetVolume(volume);
+    if (!std::isfinite(volume)) { SetVirtualError(BASS_ERROR_ILLPARAM); return FALSE; }
     if (volume < 0.0f) volume = 0.0f;
     if (volume > 1.0f) volume = 1.0f;
     ctl.Mixer().Settings().bassGlobalVolume.store(volume, std::memory_order_release);
@@ -486,11 +490,14 @@ static DWORD WINAPI Hook_BASS_ChannelIsActive(DWORD handle) {
     if (tls_internalBassDepth > 0) return ctl.RealBass().ChannelIsActive(handle);
 
     if (MixerEngine::IsVirtualSampleChannel(handle)) {
+        SetVirtualError(ctl.Mixer().HasSampleChannel(handle) ? BASS_OK : BASS_ERROR_HANDLE);
         return ctl.Mixer().SampleChannelIsActive(handle);
     }
     if (ctl.Mixer().IsManagedStream(handle)) {
+        SetVirtualError(BASS_OK);
         return ctl.Mixer().StreamIsActive(handle);
     }
+    ClearVirtualError();
     ScopedInternalBassCall guard;
     return ctl.RealBass().ChannelIsActive(handle);
 }
@@ -574,6 +581,7 @@ static QWORD WINAPI Hook_BASS_ChannelSeconds2Bytes(DWORD handle, double pos) {
 static BOOL WINAPI Hook_BASS_ChannelSetAttribute(DWORD handle, DWORD attrib, float value) {
     auto& ctl = HookController::Instance();
     if (tls_internalBassDepth > 0) return ctl.RealBass().ChannelSetAttribute(handle, attrib, value);
+    if (!std::isfinite(value)) { SetVirtualError(BASS_ERROR_ILLPARAM); return FALSE; }
 
     if (MixerEngine::IsVirtualSampleChannel(handle)) {
         BOOL ok = ctl.Mixer().SampleChannelSetAttribute(handle, attrib, value);
@@ -612,6 +620,7 @@ static BOOL WINAPI Hook_BASS_ChannelGetAttribute(DWORD handle, DWORD attrib, flo
 static BOOL WINAPI Hook_BASS_ChannelSlideAttribute(DWORD handle, DWORD attrib, float value, DWORD time) {
     auto& ctl = HookController::Instance();
     if (tls_internalBassDepth > 0) return ctl.RealBass().ChannelSlideAttribute(handle, attrib, value, time);
+    if (!std::isfinite(value)) { SetVirtualError(BASS_ERROR_ILLPARAM); return FALSE; }
 
     if (MixerEngine::IsVirtualSampleChannel(handle)) {
         BOOL ok = ctl.Mixer().SampleChannelSlideAttribute(handle, attrib, value, time);
@@ -646,17 +655,28 @@ static DWORD WINAPI Hook_BASS_ChannelGetData(DWORD handle, void* buffer, DWORD l
     auto& ctl = HookController::Instance();
     if (tls_internalBassDepth > 0) return ctl.RealBass().ChannelGetData(handle, buffer, length);
 
-    if (ctl.Mixer().IsManagedStream(handle)) {
-        return ctl.Mixer().StreamGetData(handle, buffer, length);
-    }
-    if (MixerEngine::IsVirtualSampleChannel(handle)) {
-        if (buffer && (length & 0x80000000u)) {
-            DWORD fftCode = length & 0x0Fu;
-            size_t bins = (256u << fftCode) / 2;
-            memset(buffer, 0, bins * sizeof(float));
-            return static_cast<DWORD>(bins * sizeof(float));
+    const bool sample = MixerEngine::IsVirtualSampleChannel(handle);
+    if (sample || ctl.Mixer().IsManagedStream(handle)) {
+        const bool fft = (length & BASS_DATA_FFT256) != 0;
+        const DWORD fftCode = length & 0x0Fu;
+        if ((fft && fftCode > 7) || (!buffer && length != BASS_DATA_AVAILABLE)) {
+            SetVirtualError(BASS_ERROR_ILLPARAM);
+            return static_cast<DWORD>(-1);
         }
-        return 0;
+        if (sample) {
+            if (!ctl.Mixer().HasSampleChannel(handle)) {
+                SetVirtualError(BASS_ERROR_HANDLE);
+                return static_cast<DWORD>(-1);
+            }
+            SetVirtualError(BASS_OK);
+            if (!fft) return 0;
+            const size_t bytes = ((256u << fftCode) / 2) * sizeof(float);
+            memset(buffer, 0, bytes);
+            return static_cast<DWORD>(bytes);
+        }
+        DWORD result = ctl.Mixer().StreamGetData(handle, buffer, length);
+        SetVirtualError(result == static_cast<DWORD>(-1) ? BASS_ERROR_NOTAVAIL : BASS_OK);
+        return result;
     }
     ClearVirtualError();
     ScopedInternalBassCall guard;
@@ -717,6 +737,7 @@ static DWORD WINAPI Hook_BASS_ChannelFlags(DWORD handle, DWORD flags, DWORD mask
         return ctl.Mixer().SampleChannelFlags(handle, flags, mask);
     }
     if (ctl.Mixer().IsManagedStream(handle)) {
+        ClearVirtualError();
         return ctl.Mixer().StreamFlags(handle, flags, mask);
     }
     ClearVirtualError();

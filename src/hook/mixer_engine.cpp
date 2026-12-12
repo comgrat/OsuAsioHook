@@ -225,6 +225,52 @@ void MixerEngine::TriggerTestTone() {
     testToneTrigger_.fetch_add(1, std::memory_order_acq_rel);
 }
 
+// Called by the render thread or with the stream's render gate held exclusively.
+void MixerEngine::FreezeClock(MusicStream& ms) {
+    QWORD pos = StreamGetPosition(ms.handle.load(), BASS_POS_BYTE);
+    if (pos != static_cast<QWORD>(-1)) ms.seekBytePos.store(pos, std::memory_order_release);
+    ms.clock.valid.store(false, std::memory_order_release);
+}
+
+void MixerEngine::SetGlobalPaused(bool paused) {
+    EnterCriticalSection(&streamTableCs_);
+    {
+        // Finish the current buffer, then freeze each clock before publishing the pause.
+        StreamMutation device(playbackGate_);
+        if (paused && !IsGlobalPaused()) {
+            for (auto& ms : streams_) {
+                if (!ms.inUse.load()) continue;
+                StreamMutation mutation(ms.renderGate);
+                if (ms.state.load() == BASS_ACTIVE_PLAYING) FreezeClock(ms);
+            }
+        }
+        globalPaused_.store(paused, std::memory_order_release);
+    }
+    LeaveCriticalSection(&streamTableCs_);
+}
+
+void MixerEngine::StopAllChannels() {
+    EnterCriticalSection(&streamTableCs_);
+    {
+        StreamMutation device(playbackGate_);
+        globalPaused_.store(true, std::memory_order_release);
+        EnterCriticalSection(&voiceAllocCs_);
+        for (auto& v : voices_) {
+            v.state.store(BASS_ACTIVE_STOPPED);
+            v.pendingSeekFrame.store(-1.0);
+            v.approxFramePos.store(0);
+            v.lastStateSeen = BASS_ACTIVE_STOPPED;
+        }
+        LeaveCriticalSection(&voiceAllocCs_);
+        for (auto& ms : streams_) {
+            if (!ms.inUse.load() || ms.state.load() == BASS_ACTIVE_STOPPED) continue;
+            StreamStop(ms.handle.load());
+            ms.rtLastState = BASS_ACTIVE_STOPPED;
+        }
+    }
+    LeaveCriticalSection(&streamTableCs_);
+}
+
 // ============================================================================
 // Sample Assets & Virtual Sample Channels
 // ============================================================================
@@ -505,6 +551,7 @@ BOOL MixerEngine::SampleChannelPlay(HCHANNEL ch, BOOL restart) {
     if (!v) return FALSE;
     uint32_t cur = v->state.load(std::memory_order_acquire);
     if (restart || cur == BASS_ACTIVE_STOPPED) {
+        if (restart) v->pendingSeekFrame.store(-1.0, std::memory_order_release);
         v->resetPosFlag.fetch_add(1, std::memory_order_acq_rel);
         v->approxFramePos.store(0, std::memory_order_relaxed);
         v->startOrder = voiceStartSeq_++;
@@ -527,6 +574,7 @@ BOOL MixerEngine::SampleChannelStop(HCHANNEL ch) {
     SampleVoice* v = LookupVoice(ch);
     if (!v) return FALSE;
     v->state.store(BASS_ACTIVE_STOPPED, std::memory_order_release);
+    v->pendingSeekFrame.store(-1.0, std::memory_order_release);
     v->resetPosFlag.fetch_add(1, std::memory_order_acq_rel);
     v->approxFramePos.store(0, std::memory_order_relaxed);
     return TRUE;
@@ -535,12 +583,13 @@ BOOL MixerEngine::SampleChannelStop(HCHANNEL ch) {
 DWORD MixerEngine::SampleChannelIsActive(HCHANNEL ch) {
     SampleVoice* v = LookupVoice(ch);
     if (!v) return BASS_ACTIVE_STOPPED;
-    return v->state.load(std::memory_order_acquire);
+    DWORD state = v->state.load(std::memory_order_acquire);
+    return state == BASS_ACTIVE_PLAYING && IsGlobalPaused() ? BASS_ACTIVE_PAUSED_DEVICE : state;
 }
 
 BOOL MixerEngine::SampleChannelSetAttribute(HCHANNEL ch, DWORD attrib, float value) {
     SampleVoice* v = LookupVoice(ch);
-    if (!v) return FALSE;
+    if (!v || !std::isfinite(value)) return FALSE;
     switch (attrib) {
     case BASS_ATTRIB_FREQ: {
         const SampleAsset* a = v->asset.load(std::memory_order_acquire);
@@ -592,7 +641,7 @@ BOOL MixerEngine::SampleChannelGetAttribute(HCHANNEL ch, DWORD attrib, float* va
 
 BOOL MixerEngine::SampleChannelSlideAttribute(HCHANNEL ch, DWORD attrib, float value, DWORD timeMs) {
     SampleVoice* v = LookupVoice(ch);
-    if (!v) return FALSE;
+    if (!v || !std::isfinite(value)) return FALSE;
     if (attrib == BASS_ATTRIB_VOL) {
         if (timeMs == 0) return SampleChannelSetAttribute(ch, attrib, value);
         float cur = v->volume.load(std::memory_order_acquire);
@@ -743,6 +792,9 @@ bool MixerEngine::RegisterMusicStream(HSTREAM realHandle, DWORD originalUserFlag
     ms.isReverse = isReverse;
     ms.origFreq = freq;
     ms.origChans = chans;
+    ms.sampleFlags = info.flags;
+    ms.rtLastState = BASS_ACTIVE_STOPPED;
+    ms.curGainL = ms.curGainR = ms.lastOutL = ms.lastOutR = 0.0f;
     ms.origBytesPerFrame = bytesPerFrame;
     ms.lengthBytes = lenBytes;
 
@@ -806,17 +858,17 @@ void MixerEngine::UnregisterMusicStream(HSTREAM realHandle) {
     LeaveCriticalSection(&streamTableCs_);
 }
 
-void MixerEngine::PrefillStreamLocked(MusicStream& ms, size_t maxFramesToDecode) {
-    if (!bass_ || !bass_->ChannelGetData || !bass_->ChannelGetPosition) return;
+bool MixerEngine::PrefillStreamLocked(MusicStream& ms, size_t maxFramesToDecode) {
+    if (!bass_ || !bass_->ChannelGetData || !bass_->ChannelGetPosition) return false;
     HSTREAM h = ms.handle.load(std::memory_order_relaxed);
-    if (!h) return;
+    if (!h) return false;
 
     uint64_t w = ms.writeIdx.load(std::memory_order_relaxed);
     uint64_t r = ms.readIdx.load(std::memory_order_acquire);
     uint64_t used = (w >= r) ? (w - r) : 0;
     // Keep at most ~3072 frames ahead (~69ms) to leave plenty of headroom and keep memory hot
     static constexpr size_t TARGET_FILL = 3072;
-    if (used >= TARGET_FILL) return;
+    if (used >= TARGET_FILL) return false;
 
     size_t want = TARGET_FILL - static_cast<size_t>(used);
     if (want > maxFramesToDecode) want = maxFramesToDecode;
@@ -829,6 +881,8 @@ void MixerEngine::PrefillStreamLocked(MusicStream& ms, size_t maxFramesToDecode)
     float* tmp = wideFrame.empty() ? local : wideFrame.data();
     const size_t chunkLimit = wideFrame.empty() ? std::min<size_t>(256, 1024 / chans) : 1;
 
+    const uint64_t initialWrite = w;
+    bool rewound = false;
     while (want > 0 && !ms.eofReached.load(std::memory_order_relaxed)) {
         size_t chunkFrames = std::min(want, chunkLimit);
         DWORD reqBytes = static_cast<DWORD>(chunkFrames * chans * sizeof(float));
@@ -846,22 +900,25 @@ void MixerEngine::PrefillStreamLocked(MusicStream& ms, size_t maxFramesToDecode)
         }
 
         if (gotBytes == static_cast<DWORD>(-1) || gotBytes == 0) {
-            if (ms.loop.load(std::memory_order_relaxed)) {
-                // Ensure seamless loop even if BASS_FX stream hit EOF
-                ScopedInternalBassCall guard;
-                if (bass_->ChannelSetPosition(h, 0, BASS_POS_BYTE)) {
-                    continue;
-                }
+            ScopedInternalBassCall guard;
+            // A push or network decoder can still be playing while starved for input.
+            if (!gotBytes && bass_->ChannelIsActive && bass_->ChannelIsActive(h) == BASS_ACTIVE_PLAYING) break;
+            // Some empty streams accept every seek. Require progress before retrying.
+            if (!rewound && ms.loop.load(std::memory_order_relaxed) && bass_->ChannelSetPosition &&
+                bass_->ChannelSetPosition(h, 0, BASS_POS_BYTE)) {
+                rewound = true;
+                continue;
             }
             ms.eofReached.store(true, std::memory_order_release);
             break;
         }
 
         size_t gotFrames = gotBytes / (chans * sizeof(float));
-        if (gotFrames == 0) {
+        if (gotFrames == 0 || gotBytes > reqBytes) {
             ms.eofReached.store(true, std::memory_order_release);
             break;
         }
+        rewound = false;
 
         // Compute per-frame byte position interpolation across this chunk
         double stepBytes = ms.origBytesPerFrame * static_cast<double>(ms.tempoRatio.load(std::memory_order_relaxed))
@@ -898,6 +955,7 @@ void MixerEngine::PrefillStreamLocked(MusicStream& ms, size_t maxFramesToDecode)
         ms.writeIdx.store(w, std::memory_order_release);
         want = (gotFrames < want) ? (want - gotFrames) : 0;
     }
+    return w != initialWrite;
 }
 
 BOOL MixerEngine::StreamPlay(HSTREAM h, BOOL restart) {
@@ -907,7 +965,9 @@ BOOL MixerEngine::StreamPlay(HSTREAM h, BOOL restart) {
     EnterCriticalSection(&ms->decodeCs);
     StreamMutation mutation(ms->renderGate);
     uint32_t curState = ms->state.load(std::memory_order_acquire);
-    bool needReset = (restart != FALSE) || (curState == BASS_ACTIVE_STOPPED && ms->eofReached.load(std::memory_order_relaxed));
+    // A seek can prefetch the entire remaining tail before playback starts.
+    bool needReset = restart || (curState == BASS_ACTIVE_STOPPED && ms->eofReached.load() &&
+                                 ms->readIdx.load() == ms->writeIdx.load());
 
     if (needReset) {
         uint32_t gen = ms->seekGen.fetch_add(1, std::memory_order_acq_rel) + 1;
@@ -952,17 +1012,8 @@ BOOL MixerEngine::StreamPause(HSTREAM h) {
     StreamMutation mutation(ms->renderGate);
     uint32_t cur = ms->state.load(std::memory_order_acquire);
     if (cur == BASS_ACTIVE_PLAYING) {
-        // Freeze exact current acoustic position for clean GetPosition while paused
-        QWORD exactPos = StreamGetPosition(h, BASS_POS_BYTE);
-        if (exactPos != static_cast<QWORD>(-1)) {
-            ms->seekBytePos.store(exactPos, std::memory_order_release);
-        }
+        FreezeClock(*ms);
         ms->state.store(BASS_ACTIVE_PAUSED, std::memory_order_release);
-        // Invalidate stale QPC timestamp so unpausing never jumps forward before next ASIO callback
-        uint32_t seq = ms->clock.seq.load(std::memory_order_relaxed);
-        ms->clock.seq.store(seq + 1, std::memory_order_release);
-        ms->clock.valid = false;
-        ms->clock.seq.store(seq + 2, std::memory_order_release);
         LeaveCriticalSection(&ms->decodeCs);
         return TRUE;
     }
@@ -1005,7 +1056,11 @@ BOOL MixerEngine::StreamStop(HSTREAM h) {
 DWORD MixerEngine::StreamIsActive(HSTREAM h) {
     MusicStream* ms = LookupStream(h);
     if (!ms) return BASS_ACTIVE_STOPPED;
-    return ms->state.load(std::memory_order_acquire);
+    DWORD state = ms->state.load(std::memory_order_acquire);
+    if (state != BASS_ACTIVE_PLAYING) return state;
+    if (IsGlobalPaused()) return BASS_ACTIVE_PAUSED_DEVICE;
+    if (!ms->eofReached.load() && ms->readIdx.load() == ms->writeIdx.load()) return BASS_ACTIVE_STALLED;
+    return BASS_ACTIVE_PLAYING;
 }
 
 QWORD MixerEngine::StreamGetPosition(HSTREAM h, DWORD mode) {
@@ -1124,7 +1179,7 @@ BOOL MixerEngine::StreamSetPosition(HSTREAM h, QWORD pos, DWORD mode) {
 
 BOOL MixerEngine::StreamSetAttribute(HSTREAM h, DWORD attrib, float value) {
     MusicStream* ms = LookupStream(h);
-    if (!ms) return FALSE;
+    if (!ms || !std::isfinite(value)) return FALSE;
 
     switch (attrib) {
     case BASS_ATTRIB_VOL:
@@ -1180,7 +1235,7 @@ BOOL MixerEngine::StreamSetAttribute(HSTREAM h, DWORD attrib, float value) {
                 }
             }
         }
-        if (attrib == BASS_ATTRIB_REVERSE_DIR) {
+        if (ok && attrib == BASS_ATTRIB_REVERSE_DIR) {
             float newDir = (value < 0.0f) ? -1.0f : 1.0f;
             if (newDir != ms->reverseDir.load(std::memory_order_relaxed)) rateChanged = true;
             ms->reverseDir.store(newDir, std::memory_order_release);
@@ -1248,7 +1303,7 @@ BOOL MixerEngine::StreamGetAttribute(HSTREAM h, DWORD attrib, float* value) {
 
 BOOL MixerEngine::StreamSlideAttribute(HSTREAM h, DWORD attrib, float value, DWORD timeMs) {
     MusicStream* ms = LookupStream(h);
-    if (!ms) return FALSE;
+    if (!ms || !std::isfinite(value)) return FALSE;
     if (attrib == BASS_ATTRIB_VOL) {
         if (timeMs == 0) return StreamSetAttribute(h, attrib, value);
         float cur = ms->volume.load(std::memory_order_acquire);
@@ -1293,9 +1348,6 @@ BOOL MixerEngine::StreamGetInfo(HSTREAM h, BASS_CHANNELINFO* info) {
 DWORD MixerEngine::StreamFlags(HSTREAM h, DWORD flags, DWORD mask) {
     MusicStream* ms = LookupStream(h);
     if (!ms || !bass_ || !bass_->ChannelFlags) return static_cast<DWORD>(-1);
-    if (mask & BASS_SAMPLE_LOOP) {
-        ms->loop.store((flags & BASS_SAMPLE_LOOP) != 0, std::memory_order_release);
-    }
     DWORD res = 0;
     {
         ScopedInternalBassCall guard;
@@ -1303,6 +1355,8 @@ DWORD MixerEngine::StreamFlags(HSTREAM h, DWORD flags, DWORD mask) {
         DWORD safeMask = mask & ~BASS_STREAM_DECODE;
         res = bass_->ChannelFlags(h, flags & safeMask, safeMask);
     }
+    if (res == static_cast<DWORD>(-1)) return res;
+    if (mask & BASS_SAMPLE_LOOP) ms->loop.store((res & BASS_SAMPLE_LOOP) != 0, std::memory_order_release);
     if (!(ms->userFlags & BASS_STREAM_DECODE)) {
         res &= ~BASS_STREAM_DECODE;
     }
@@ -1389,7 +1443,7 @@ DWORD MixerEngine::StreamGetData(HSTREAM h, void* buffer, DWORD length) {
         uint64_t w = ms->writeIdx.load(std::memory_order_acquire);
         uint64_t r = ms->readIdx.load(std::memory_order_acquire);
         uint64_t avail = (w > r) ? (w - r) : 0;
-        return static_cast<DWORD>(avail * ms->origChans * 2);
+        return static_cast<DWORD>(avail * ms->origBytesPerFrame);
     }
 
     if (!buffer) return 0;
@@ -1446,28 +1500,29 @@ DWORD MixerEngine::StreamGetData(HSTREAM h, void* buffer, DWORD length) {
         return static_cast<DWORD>(numBins * sizeof(float));
     }
 
-    // Non-FFT PCM tap read (returns latest stereo PCM from tap buffer)
-    bool wantFloat = (length & BASS_DATA_FLOAT) != 0;
-    DWORD byteCount = length & 0x0FFFFFFFu;
-    size_t frameSize = wantFloat ? (2 * sizeof(float)) : (2 * sizeof(int16_t));
-    size_t frames = byteCount / frameSize;
-    if (frames > TAP_FRAMES) frames = TAP_FRAMES;
-    uint64_t w = ms->tapWriteIdx.load(std::memory_order_acquire);
-    size_t startOff = (w >= frames) ? static_cast<size_t>(w - frames) : 0;
-
-    if (wantFloat) {
-        float* out = static_cast<float*>(buffer);
-        for (size_t i = 0; i < frames; ++i) {
-            size_t idx = (startOff + i) & TAP_MASK;
-            out[i * 2] = ms->tapL[idx].load(std::memory_order_relaxed);
-            out[i * 2 + 1] = ms->tapR[idx].load(std::memory_order_relaxed);
-        }
-    } else {
-        int16_t* out = static_cast<int16_t*>(buffer);
-        for (size_t i = 0; i < frames; ++i) {
-            size_t idx = (startOff + i) & TAP_MASK;
-            out[i * 2] = static_cast<int16_t>(std::max(-1.0f, std::min(1.0f, ms->tapL[idx].load(std::memory_order_relaxed))) * 32767.0f);
-            out[i * 2 + 1] = static_cast<int16_t>(std::max(-1.0f, std::min(1.0f, ms->tapR[idx].load(std::memory_order_relaxed))) * 32767.0f);
+    // A seek resets the write index, not the tap storage. Only read this generation.
+    RenderAccess access(ms->renderGate);
+    if (!access.acquired || ms->handle.load() != h) return 0;
+    const size_t channels = ms->origChans;
+    if (channels > 2) return static_cast<DWORD>(-1); // Only the routed pair is retained.
+    const bool wantFloat = (length & BASS_DATA_FLOAT) || (ms->sampleFlags & BASS_SAMPLE_FLOAT);
+    const bool want8Bit = (ms->sampleFlags & BASS_SAMPLE_8BITS) != 0;
+    const size_t frameSize = channels * (wantFloat ? sizeof(float) : (want8Bit ? 1 : sizeof(int16_t)));
+    const uint64_t w = ms->tapWriteIdx.load(std::memory_order_acquire);
+    const size_t available = static_cast<size_t>(std::min<uint64_t>(w, TAP_FRAMES));
+    const size_t frames = std::min<size_t>(available, (length & 0x0FFFFFFFu) / frameSize);
+    for (size_t i = 0; i < frames; ++i) {
+        size_t idx = static_cast<size_t>(w - frames + i) & TAP_MASK;
+        for (size_t c = 0; c < channels; ++c) {
+            float value = (c ? ms->tapR : ms->tapL)[idx].load(std::memory_order_relaxed);
+            size_t offset = i * channels + c;
+            if (wantFloat) {
+                static_cast<float*>(buffer)[offset] = value;
+            } else {
+                value = std::max(-1.0f, std::min(1.0f, value));
+                if (want8Bit) static_cast<uint8_t*>(buffer)[offset] = static_cast<uint8_t>(std::min(255.0f, 128 + value * 128));
+                else static_cast<int16_t*>(buffer)[offset] = static_cast<int16_t>(std::min(32767.0f, value * 32768));
+            }
         }
     }
     return static_cast<DWORD>(frames * frameSize);
@@ -1534,8 +1589,7 @@ void MixerEngine::RunDecoderLoop() {
                     if (ms.inUse.load(std::memory_order_acquire) &&
                         ms.state.load(std::memory_order_acquire) == BASS_ACTIVE_PLAYING &&
                         !ms.eofReached.load(std::memory_order_relaxed)) {
-                        PrefillStreamLocked(ms, 1024);
-                        didWork = true;
+                        if (PrefillStreamLocked(ms, 1024)) didWork = true;
                     }
                     LeaveCriticalSection(&ms.decodeCs);
                 }
@@ -1742,13 +1796,23 @@ void MixerEngine::MixMusicStreams(float* musL, float* musR, long frames, double 
         uint64_t w = ms.writeIdx.load(std::memory_order_acquire);
         uint64_t avail = (w > r) ? (w - r) : 0;
 
-        if (avail == 0) {
-            if (ms.eofReached.load(std::memory_order_acquire)) {
-                uint32_t expected = BASS_ACTIVE_PLAYING;
-                ms.state.compare_exchange_strong(expected, BASS_ACTIVE_STOPPED, std::memory_order_acq_rel);
-                ms.seekBytePos.store(ms.lengthBytes, std::memory_order_release);
-                ms.rtLastState = BASS_ACTIVE_STOPPED;
+        // The decoder can publish a final block after we sampled writeIdx.
+        auto atEnd = [&] {
+            return r == w && ms.eofReached.load(std::memory_order_acquire) &&
+                   ms.writeIdx.load(std::memory_order_acquire) == w;
+        };
+        auto finish = [&] {
+            if (ms.lengthBytes) {
+                ms.seekBytePos.store(ms.reverseDir.load() < 0 ? 0 : ms.lengthBytes, std::memory_order_release);
+            } else if (ms.clock.valid.load()) {
+                FreezeClock(ms);
             }
+            ms.state.store(BASS_ACTIVE_STOPPED, std::memory_order_release);
+            ms.rtLastState = BASS_ACTIVE_STOPPED;
+        };
+        if (avail == 0) {
+            if (atEnd()) finish();
+            else if (ms.clock.valid.load()) FreezeClock(ms);
             continue;
         }
 
@@ -1805,22 +1869,7 @@ void MixerEngine::MixMusicStreams(float* musL, float* musR, long frames, double 
         ms.tapSampleRate.store(sampleRate, std::memory_order_relaxed);
 
         float outL = 0.0f, outR = 0.0f;
-        bool hitEnd = false;
-
-        for (long f = 0; f < frames; ++f) {
-            uint64_t intAdvance = static_cast<uint64_t>(ms.fracPos);
-            if (intAdvance > 0) {
-                r += std::min(intAdvance, w - r);
-                ms.fracPos -= static_cast<double>(intAdvance);
-            }
-
-            if (r >= w) {
-                if (ms.eofReached.load(std::memory_order_acquire)) {
-                    hitEnd = true;
-                }
-                break;
-            }
-
+        for (long f = 0; f < frames && r < w; ++f) {
             float frac = static_cast<float>(ms.fracPos);
             uint64_t rem = w - r;
             float sL, sR;
@@ -1862,18 +1911,20 @@ void MixerEngine::MixMusicStreams(float* musL, float* musR, long frames, double 
             musR[f] += outR;
 
             ms.fracPos += step;
+            // Commit consumed whole frames immediately, even at a buffer boundary.
+            const uint64_t advance = static_cast<uint64_t>(ms.fracPos);
+            r += std::min(advance, w - r);
+            ms.fracPos -= static_cast<double>(advance);
         }
 
+        const bool hitEnd = atEnd();
         ms.readIdx.store(r, std::memory_order_release);
         ms.tapWriteIdx.store(tapW, std::memory_order_release);
         ms.lastOutL = hitEnd ? 0.0f : outL;
         ms.lastOutR = hitEnd ? 0.0f : outR;
 
         if (hitEnd) {
-            uint32_t expected = BASS_ACTIVE_PLAYING;
-            ms.state.compare_exchange_strong(expected, BASS_ACTIVE_STOPPED, std::memory_order_acq_rel);
-            ms.seekBytePos.store(ms.lengthBytes, std::memory_order_release);
-            ms.rtLastState = BASS_ACTIVE_STOPPED;
+            finish();
         } else {
             ms.rtLastState = BASS_ACTIVE_PLAYING;
             if (!ms.eofReached.load(std::memory_order_relaxed) && (w - r) < 2048) {
@@ -1907,9 +1958,12 @@ void MixerEngine::Render(float* outL, float* outR, long frames, double sampleRat
     int32_t activeVoices = 0;
     int32_t activeStreams = 0;
 
-    if (!globalPaused_.load(std::memory_order_acquire)) {
-        MixMusicStreams(scratchMusL_.data(), scratchMusR_.data(), frames, sampleRate, qpcTimestamp, resamplerQuality, activeStreams);
-        MixSampleVoices(scratchSfxL_.data(), scratchSfxR_.data(), frames, sampleRate, resamplerQuality, activeVoices);
+    {
+        RenderAccess device(playbackGate_);
+        if (device.acquired && !IsGlobalPaused()) {
+            MixMusicStreams(scratchMusL_.data(), scratchMusR_.data(), frames, sampleRate, qpcTimestamp, resamplerQuality, activeStreams);
+            MixSampleVoices(scratchSfxL_.data(), scratchSfxR_.data(), frames, sampleRate, resamplerQuality, activeVoices);
+        }
     }
 
     // UI Test Chime (gentle harmonic chord)
@@ -2018,7 +2072,7 @@ MixerTelemetry MixerEngine::GetTelemetry() {
             HSTREAM h = ms.handle.load(std::memory_order_relaxed);
             QWORD posB = StreamGetPosition(h, BASS_POS_BYTE);
             double bps = ms.origBytesPerFrame * static_cast<double>(ms.origFreq);
-            t.musicPlaying = (st == BASS_ACTIVE_PLAYING) ? 1 : 0;
+            t.musicPlaying = (StreamIsActive(h) == BASS_ACTIVE_PLAYING) ? 1 : 0;
             t.musicPositionMs = (bps > 0.0 && posB != static_cast<QWORD>(-1)) ? (static_cast<double>(posB) / bps * 1000.0) : 0.0;
             t.musicLengthMs = (bps > 0.0) ? (static_cast<double>(ms.lengthBytes) / bps * 1000.0) : 0.0;
             t.musicRateRatio = ms.tempoRatio.load(std::memory_order_relaxed);

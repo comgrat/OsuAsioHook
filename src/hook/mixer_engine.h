@@ -156,6 +156,7 @@ public:
     void UnregisterSample(HSAMPLE hSample);
     void StopSampleVoices(HSAMPLE hSample);
     HCHANNEL AcquireSampleChannel(HSAMPLE hSample, BOOL onlynew);
+    bool HasSampleChannel(HCHANNEL ch) { return LookupVoice(ch) != nullptr; }
 
     BOOL SampleChannelPlay(HCHANNEL ch, BOOL restart);
     BOOL SampleChannelPause(HCHANNEL ch);
@@ -195,7 +196,8 @@ public:
     DWORD StreamGetData(HSTREAM h, void* buffer, DWORD length);
 
     // Global pause/stop/start (BASS_Pause / BASS_Start / BASS_Stop)
-    void SetGlobalPaused(bool paused) { globalPaused_.store(paused, std::memory_order_release); }
+    void SetGlobalPaused(bool paused);
+    void StopAllChannels();
     bool IsGlobalPaused() const { return globalPaused_.load(std::memory_order_acquire); }
 
     MixerRuntimeSettings& Settings() { return settings_; }
@@ -258,6 +260,7 @@ private:
 
         DWORD origFreq = 44100;
         DWORD origChans = 2;
+        DWORD sampleFlags = 0;
         double origBytesPerFrame = 4.0;
         QWORD lengthBytes = 0;
 
@@ -318,7 +321,8 @@ private:
 
     static DWORD WINAPI DecoderThreadProc(LPVOID param);
     void RunDecoderLoop();
-    void PrefillStreamLocked(MusicStream& ms, size_t maxFramesToDecode);
+    bool PrefillStreamLocked(MusicStream& ms, size_t maxFramesToDecode);
+    void FreezeClock(MusicStream& ms);
     void ReclaimRetiredAssets();
 
     SampleVoice* LookupVoice(HCHANNEL ch);
@@ -335,6 +339,7 @@ private:
     CRITICAL_SECTION assetCs_{};
     CRITICAL_SECTION voiceAllocCs_{};
     CRITICAL_SECTION streamTableCs_{};
+    SRWLOCK playbackGate_ = SRWLOCK_INIT;
 
     std::unordered_map<HSAMPLE, std::shared_ptr<SampleAsset>> assets_;
     std::vector<RetiredAsset> retiredAssets_;

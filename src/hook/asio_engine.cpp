@@ -351,6 +351,10 @@ AsioStatus AsioEngine::GetStatus() const {
     EnterCriticalSection(&statusCs_);
     AsioStatus s = status_;
     LeaveCriticalSection(&statusCs_);
+    // Driver callbacks update the same values used by the mixer without locking the UI.
+    s.sampleRate = GetSampleRate();
+    s.inputLatency = inputLatency_.load(std::memory_order_acquire);
+    s.outputLatency = GetOutputLatencySamples();
     return s;
 }
 
@@ -367,6 +371,7 @@ bool AsioEngine::InternalInitAndStart(const AsioEngineConfig& cfg) {
         mixBufR_.assign(static_cast<size_t>(bs), 0.0f);
         sampleRate_.store(sr, std::memory_order_release);
         bufferSize_.store(bs, std::memory_order_release);
+        inputLatency_.store(bs, std::memory_order_release);
         outputLatency_.store(bs, std::memory_order_release);
         mockStop_.store(false, std::memory_order_release);
         running_.store(true, std::memory_order_release);
@@ -377,14 +382,11 @@ bool AsioEngine::InternalInitAndStart(const AsioEngineConfig& cfg) {
         status_.lastError = ASE_OK;
         status_.activeDriverName = "Mock ASIO (Self-Test)";
         status_.lastErrorMsg.clear();
-        status_.sampleRate = sr;
         status_.bufferSize = bs;
         status_.minBufferSize = 8;
         status_.maxBufferSize = 2048;
         status_.preferredBufferSize = bs;
         status_.granularity = 8;
-        status_.inputLatency = bs;
-        status_.outputLatency = bs;
         status_.outputChannelCount = 2;
         status_.sampleType = ASIOSTFloat32LSB;
         status_.postOutputSupported = true;
@@ -540,7 +542,7 @@ bool AsioEngine::TryOpenSingleDriver(const AsioDriverDesc& chosen, const AsioEng
     }
 
     long chOff = cfg.outputChannelOffset;
-    if (chOff < 0 || chOff + 1 >= outChans) chOff = 0;
+    if (chOff < 0 || chOff >= outChans - 1) chOff = 0;
 
     bufInfos_[0].isInput = ASIOFalse;
     bufInfos_[0].channelNum = chOff;
@@ -599,6 +601,7 @@ bool AsioEngine::TryOpenSingleDriver(const AsioDriverDesc& chosen, const AsioEng
 
     sampleRate_.store(curRate, std::memory_order_release);
     bufferSize_.store(chosenBuf, std::memory_order_release);
+    inputLatency_.store(inLat, std::memory_order_release);
     outputLatency_.store(outLat, std::memory_order_release);
 
     for (int c = 0; c < 2; ++c) {
@@ -623,14 +626,11 @@ bool AsioEngine::TryOpenSingleDriver(const AsioDriverDesc& chosen, const AsioEng
     status_.lastError = ASE_OK;
     status_.activeDriverName = chosen.name;
     status_.lastErrorMsg.clear();
-    status_.sampleRate = curRate;
     status_.bufferSize = chosenBuf;
     status_.minBufferSize = minSz;
     status_.maxBufferSize = maxSz;
     status_.preferredBufferSize = prefSz;
     status_.granularity = gran;
-    status_.inputLatency = inLat;
-    status_.outputLatency = outLat;
     status_.outputChannelCount = outChans;
     status_.sampleType = chanInfos_[0].type;
     status_.postOutputSupported = postOutputSupported_;
@@ -703,8 +703,12 @@ void AsioEngine::InternalStopAndRelease() {
         driver_ = nullptr;
     }
 
+    // A reset queued before Stop must not reopen a driver after it is released.
+    resetRequested_.store(false, std::memory_order_release);
+    callbacks_ = {};
     EnterCriticalSection(&statusCs_);
     status_.running = false;
+    status_.initialized = false;
     LeaveCriticalSection(&statusCs_);
 }
 
@@ -835,9 +839,6 @@ void AsioEngine::OnBufferSwitch(long doubleBufferIndex, ASIOBool /*directProcess
 void AsioEngine::OnSampleRateDidChange(ASIOSampleRate sRate) {
     if (sRate >= 8000.0 && sRate <= 768000.0) {
         sampleRate_.store(sRate, std::memory_order_release);
-        EnterCriticalSection(&statusCs_);
-        status_.sampleRate = sRate;
-        LeaveCriticalSection(&statusCs_);
     }
 }
 
@@ -859,18 +860,22 @@ long AsioEngine::OnAsioMessage(long selector, long value, void* /*message*/, dou
     case kAsioEngineVersion:
         return 2;
     case kAsioSupportsTimeInfo:
-        return 1;
+        return callbacks_.bufferSwitchTimeInfo ? 1 : 0;
     case kAsioResetRequest:
     case kAsioBufferSizeChange:
     case kAsioResyncRequest:
-        if (!resetRequested_.exchange(true, std::memory_order_acq_rel) && hiddenWnd_) {
-            PostMessageW(hiddenWnd_, WM_ASIO_RESET, 0, 0);
+        if (!hiddenWnd_) return 0;
+        if (!resetRequested_.exchange(true, std::memory_order_acq_rel) &&
+            !PostMessageW(hiddenWnd_, WM_ASIO_RESET, 0, 0)) {
+            resetRequested_.store(false, std::memory_order_release);
+            return 0;
         }
         return 1;
     case kAsioLatenciesChanged:
         if (driver_) {
             long inLat = 0, outLat = bufferSize_.load(std::memory_order_acquire);
             if (driver_->lpVtbl->getLatencies(driver_, &inLat, &outLat) == ASE_OK) {
+                inputLatency_.store(inLat, std::memory_order_release);
                 outputLatency_.store(outLat, std::memory_order_release);
             }
         }
