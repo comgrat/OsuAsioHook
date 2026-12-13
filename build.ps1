@@ -39,7 +39,6 @@ Write-Host "[2/3] Building standalone UI launcher OsuAsioControl.exe..." -Foregr
     (Join-Path $root "src\ui\Artwork.cs") `
     (Join-Path $root "src\ui\Theme.cs") `
     (Join-Path $root "src\ui\Fields.cs") `
-    (Join-Path $root "src\ui\OutputMonitor.cs") `
     (Join-Path $root "src\ui\Layout.cs") `
     (Join-Path $root "src\ui\MainForm.cs")
 if ($LASTEXITCODE -ne 0) { throw "OsuAsioControl.exe build failed!" }

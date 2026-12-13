@@ -227,8 +227,7 @@ void MixerEngine::TriggerTestTone() {
 
 // Called by the render thread or with the stream's render gate held exclusively.
 void MixerEngine::FreezeClock(MusicStream& ms) {
-    QWORD pos = StreamGetPosition(ms.handle.load(), BASS_POS_BYTE);
-    if (pos != static_cast<QWORD>(-1)) ms.seekBytePos.store(pos, std::memory_order_release);
+    ReadClock(ms);
     ms.clock.valid.store(false, std::memory_order_release);
 }
 
@@ -811,15 +810,13 @@ bool MixerEngine::RegisterMusicStream(HSTREAM realHandle, DWORD originalUserFlag
     ms.readIdx.store(0, std::memory_order_relaxed);
     ms.writeIdx.store(0, std::memory_order_relaxed);
     ms.eofReached.store(false, std::memory_order_relaxed);
-    ms.seekBytePos.store(0, std::memory_order_relaxed);
+    ms.playbackBytePos.store(0, std::memory_order_relaxed);
     ms.tapWriteIdx.store(0, std::memory_order_relaxed);
     std::fill_n(ms.tapL.get(), TAP_FRAMES, 0.0f);
     std::fill_n(ms.tapR.get(), TAP_FRAMES, 0.0f);
 
     uint32_t nextGen = ms.seekGen.fetch_add(1, std::memory_order_acq_rel) + 1;
     ms.clock.valid = false;
-    ms.clock.generation = nextGen;
-    ms.clock.bytePos = 0;
     ms.activeGen.store(nextGen, std::memory_order_release);
     ms.inUse.store(true, std::memory_order_release);
     LeaveCriticalSection(&ms.decodeCs);
@@ -882,8 +879,10 @@ bool MixerEngine::PrefillStreamLocked(MusicStream& ms, size_t maxFramesToDecode)
     const size_t chunkLimit = wideFrame.empty() ? std::min<size_t>(256, 1024 / chans) : 1;
 
     const uint64_t initialWrite = w;
+    if (!w) ms.loopBufferedUntil.store(0, std::memory_order_relaxed);
     bool rewound = false;
     while (want > 0 && !ms.eofReached.load(std::memory_order_relaxed)) {
+        const bool looping = ms.loop.load(std::memory_order_acquire) || rewound;
         size_t chunkFrames = std::min(want, chunkLimit);
         DWORD reqBytes = static_cast<DWORD>(chunkFrames * chans * sizeof(float));
 
@@ -893,7 +892,7 @@ bool MixerEngine::PrefillStreamLocked(MusicStream& ms, size_t maxFramesToDecode)
         {
             ScopedInternalBassCall guard;
             posBefore = bass_->ChannelGetPosition(h, BASS_POS_BYTE);
-            if (posBefore == static_cast<QWORD>(-1)) posBefore = ms.seekBytePos.load(std::memory_order_relaxed);
+            if (posBefore == static_cast<QWORD>(-1)) posBefore = ms.playbackBytePos.load(std::memory_order_relaxed);
             gotBytes = bass_->ChannelGetData(h, tmp, reqBytes | BASS_DATA_FLOAT);
             posAfter = bass_->ChannelGetPosition(h, BASS_POS_BYTE);
             if (posAfter == static_cast<QWORD>(-1)) posAfter = posBefore;
@@ -952,6 +951,8 @@ bool MixerEngine::PrefillStreamLocked(MusicStream& ms, size_t maxFramesToDecode)
         }
 
         w += gotFrames;
+        // Queued frames can still contain a wrap after the caller disables looping.
+        if (looping) ms.loopBufferedUntil.store(w, std::memory_order_release);
         ms.writeIdx.store(w, std::memory_order_release);
         want = (gotFrames < want) ? (want - gotFrames) : 0;
     }
@@ -981,15 +982,8 @@ BOOL MixerEngine::StreamPlay(HSTREAM h, BOOL restart) {
         ms->writeIdx.store(0, std::memory_order_relaxed);
         ms->tapWriteIdx.store(0, std::memory_order_release);
         ms->eofReached.store(false, std::memory_order_relaxed);
-        ms->seekBytePos.store(0, std::memory_order_relaxed);
-        {
-            uint32_t seq = ms->clock.seq.load(std::memory_order_relaxed);
-            ms->clock.seq.store(seq + 1, std::memory_order_release);
-            ms->clock.valid = false;
-            ms->clock.bytePos = 0;
-            ms->clock.generation = gen;
-            ms->clock.seq.store(seq + 2, std::memory_order_release);
-        }
+        ms->playbackBytePos.store(0, std::memory_order_relaxed);
+        ms->clock.valid.store(false, std::memory_order_release);
         PrefillStreamLocked(*ms, 1024);
         ms->activeGen.store(gen, std::memory_order_release);
     } else if (curState != BASS_ACTIVE_PLAYING) {
@@ -1039,15 +1033,8 @@ BOOL MixerEngine::StreamStop(HSTREAM h) {
     ms->writeIdx.store(0, std::memory_order_relaxed);
     ms->tapWriteIdx.store(0, std::memory_order_release);
     ms->eofReached.store(false, std::memory_order_relaxed);
-    ms->seekBytePos.store(0, std::memory_order_relaxed);
-    {
-        uint32_t seq = ms->clock.seq.load(std::memory_order_relaxed);
-        ms->clock.seq.store(seq + 1, std::memory_order_release);
-        ms->clock.valid = false;
-        ms->clock.bytePos = 0;
-        ms->clock.generation = gen;
-        ms->clock.seq.store(seq + 2, std::memory_order_release);
-    }
+    ms->playbackBytePos.store(0, std::memory_order_relaxed);
+    ms->clock.valid.store(false, std::memory_order_release);
     ms->activeGen.store(gen, std::memory_order_release);
     LeaveCriticalSection(&ms->decodeCs);
     return TRUE;
@@ -1073,63 +1060,55 @@ QWORD MixerEngine::StreamGetPosition(HSTREAM h, DWORD mode) {
             ScopedInternalBassCall guard;
             return bass_->ChannelGetPosition(h, mode);
         }
-        return ms->seekBytePos.load(std::memory_order_acquire);
+        return ms->playbackBytePos.load(std::memory_order_acquire);
     }
 
-    uint32_t st = ms->state.load(std::memory_order_acquire);
-    uint32_t curSeekGen = ms->seekGen.load(std::memory_order_acquire);
+    // Never let a reader from the previous seek advance the new cursor. Control
+    // operations hold this gate exclusively. A busy control thread needn't block us.
+    RenderAccess access(ms->renderGate);
+    if (!ms->inUse.load() || ms->handle.load() != h) return static_cast<QWORD>(-1);
+    if (!access.acquired) return ms->playbackBytePos.load(std::memory_order_acquire);
+    return ReadClock(*ms);
+}
 
-    if (st != BASS_ACTIVE_PLAYING || globalPaused_.load(std::memory_order_acquire)) {
-        return ms->seekBytePos.load(std::memory_order_acquire);
+QWORD MixerEngine::UpdateCursor(MusicStream& ms, QWORD previous, double bytes, bool forward) {
+    if (bytes < 0.0) bytes = 0.0;
+    if (ms.lengthBytes && bytes > static_cast<double>(ms.lengthBytes)) {
+        bytes = static_cast<double>(ms.lengthBytes);
     }
+    const QWORD next = static_cast<QWORD>(bytes);
+    // A competing reader or a new buffer wins without spinning on the audio
+    // thread. Never retry a stale estimate against a new cursor after a wrap.
+    if (forward ? next <= previous : next >= previous) return previous;
+    return ms.playbackBytePos.compare_exchange_strong(previous, next) ? next : previous;
+}
 
-    // Lock-free seqlock read of latest RT audio ClockSnapshot
-    uint64_t snapBytes = 0;
-    int64_t snapQpc = 0;
-    double snapBytesPerSec = 0.0;
-    uint32_t snapGen = 0;
-    bool snapValid = false;
+// Called with renderGate held. Seeking, restarting and changing tempo all
+// invalidate the snapshot and reset the cursor under the exclusive gate.
+QWORD MixerEngine::ReadClock(MusicStream& ms) {
+    if (ms.state.load(std::memory_order_acquire) != BASS_ACTIVE_PLAYING || IsGlobalPaused()) {
+        return ms.playbackBytePos.load(std::memory_order_acquire);
+    }
 
     for (int attempt = 0; attempt < 8; ++attempt) {
-        uint32_t s1 = ms->clock.seq.load(std::memory_order_acquire);
-        if (s1 & 1u) continue;
-        snapBytes = ms->clock.bytePos;
-        snapQpc = ms->clock.qpcTimestamp;
-        snapBytesPerSec = ms->clock.bytesPerSec;
-        snapGen = ms->clock.generation;
-        snapValid = ms->clock.valid;
-        uint32_t s2 = ms->clock.seq.load(std::memory_order_acquire);
-        if (s1 == s2) break;
-        snapValid = false;
-    }
+        const uint32_t seq = ms.clock.seq.load(std::memory_order_acquire);
+        if (seq & 1u) continue;
+        if (!ms.clock.valid.load(std::memory_order_acquire)) break;
+        const double start = ms.clock.bytePos.load();
+        const int64_t qpc = ms.clock.qpcTimestamp.load();
+        const double rate = ms.clock.bytesPerSec.load();
+        const double duration = ms.clock.durationSec.load();
+        QWORD previous = ms.playbackBytePos.load(std::memory_order_acquire);
+        if (seq != ms.clock.seq.load(std::memory_order_acquire)) continue;
 
-    if (!snapValid || snapGen != curSeekGen) {
-        return ms->seekBytePos.load(std::memory_order_acquire);
+        LARGE_INTEGER now{};
+        QueryPerformanceCounter(&now);
+        const double dt = std::clamp((now.QuadPart - qpc) * qpcInvFreq_, 0.0, duration);
+        return UpdateCursor(ms, previous, start + dt * rate, rate >= 0.0);
     }
-
-    LARGE_INTEGER now{};
-    QueryPerformanceCounter(&now);
-    double dtSec = static_cast<double>(now.QuadPart - snapQpc) * qpcInvFreq_;
-    if (dtSec < 0.0) dtSec = 0.0;
-    if (dtSec > 0.15) dtSec = 0.15;
-
-    // Acoustic DAC latency compensation
-    double latencySec = 0.0;
-    if (settings_.autoCompensateLatency.load(std::memory_order_relaxed)) {
-        double sr = lastRenderSampleRate_.load(std::memory_order_relaxed);
-        long outLat = lastOutputLatencySamples_.load(std::memory_order_relaxed);
-        if (sr > 0.0 && outLat > 0) {
-            latencySec += static_cast<double>(outLat) / sr;
-        }
-    }
-    latencySec += static_cast<double>(settings_.latencyCompensationMs.load(std::memory_order_relaxed)) * 0.001;
-
-    double est = static_cast<double>(snapBytes) + (dtSec - latencySec) * snapBytesPerSec;
-    if (est < 0.0) est = 0.0;
-    if (ms->lengthBytes > 0 && est > static_cast<double>(ms->lengthBytes)) {
-        est = static_cast<double>(ms->lengthBytes);
-    }
-    return static_cast<QWORD>(est);
+    // The writer may be preempted with an odd sequence. Use the live cursor,
+    // never the initial seek target or an extrapolation through a decoder stall.
+    return ms.playbackBytePos.load(std::memory_order_acquire);
 }
 
 BOOL MixerEngine::StreamSetPosition(HSTREAM h, QWORD pos, DWORD mode) {
@@ -1159,15 +1138,8 @@ BOOL MixerEngine::StreamSetPosition(HSTREAM h, QWORD pos, DWORD mode) {
     ms->writeIdx.store(0, std::memory_order_relaxed);
     ms->tapWriteIdx.store(0, std::memory_order_release);
     ms->eofReached.store(false, std::memory_order_relaxed);
-    ms->seekBytePos.store(actualBytePos, std::memory_order_release);
-    {
-        uint32_t seq = ms->clock.seq.load(std::memory_order_relaxed);
-        ms->clock.seq.store(seq + 1, std::memory_order_release);
-        ms->clock.valid = false;
-        ms->clock.bytePos = actualBytePos;
-        ms->clock.generation = gen;
-        ms->clock.seq.store(seq + 2, std::memory_order_release);
-    }
+    ms->playbackBytePos.store(actualBytePos, std::memory_order_release);
+    ms->clock.valid.store(false, std::memory_order_release);
 
     PrefillStreamLocked(*ms, 1024);
     ms->activeGen.store(gen, std::memory_order_release);
@@ -1243,7 +1215,7 @@ BOOL MixerEngine::StreamSetAttribute(HSTREAM h, DWORD attrib, float value) {
         if (rateChanged && (attrib == BASS_ATTRIB_TEMPO || attrib == BASS_ATTRIB_TEMPO_PITCH || attrib == BASS_ATTRIB_TEMPO_FREQ || attrib == BASS_ATTRIB_REVERSE_DIR)) {
             StreamMutation mutation(ms->renderGate);
             // Flush pre-decoded frames at the old tempo so DT/HT/speed changes take effect instantly
-            QWORD curPos = StreamGetPosition(h, BASS_POS_BYTE);
+            QWORD curPos = ReadClock(*ms);
             uint32_t gen = ms->seekGen.fetch_add(1, std::memory_order_acq_rel) + 1;
             if (curPos != static_cast<QWORD>(-1) && bass_ && bass_->ChannelSetPosition) {
                 ScopedInternalBassCall guard;
@@ -1254,13 +1226,9 @@ BOOL MixerEngine::StreamSetAttribute(HSTREAM h, DWORD attrib, float value) {
             ms->tapWriteIdx.store(0, std::memory_order_release);
             ms->eofReached.store(false, std::memory_order_relaxed);
             if (curPos != static_cast<QWORD>(-1)) {
-                ms->seekBytePos.store(curPos, std::memory_order_release);
+                ms->playbackBytePos.store(curPos, std::memory_order_release);
             }
-            uint32_t seq = ms->clock.seq.load(std::memory_order_relaxed);
-            ms->clock.seq.store(seq + 1, std::memory_order_release);
-            ms->clock.valid = false;
-            ms->clock.generation = gen;
-            ms->clock.seq.store(seq + 2, std::memory_order_release);
+            ms->clock.valid.store(false, std::memory_order_release);
             PrefillStreamLocked(*ms, 1024);
             ms->activeGen.store(gen, std::memory_order_release);
         }
@@ -1750,7 +1718,7 @@ void MixerEngine::MixSampleVoices(float* sfxL, float* sfxR, long frames, double 
     }
 }
 
-void MixerEngine::MixMusicStreams(float* musL, float* musR, long frames, double sampleRate, int64_t qpcTimestamp, int resamplerQuality, int32_t& outActiveCount) {
+void MixerEngine::MixMusicStreams(float* musL, float* musR, long frames, double sampleRate, int64_t qpcTimestamp, double latencySec, int resamplerQuality, int32_t& outActiveCount) {
     outActiveCount = 0;
     bool needDecoderWake = false;
     const float gVol = settings_.bassGlobalVolume.load(std::memory_order_relaxed) *
@@ -1803,16 +1771,25 @@ void MixerEngine::MixMusicStreams(float* musL, float* musR, long frames, double 
         };
         auto finish = [&] {
             if (ms.lengthBytes) {
-                ms.seekBytePos.store(ms.reverseDir.load() < 0 ? 0 : ms.lengthBytes, std::memory_order_release);
+                ms.playbackBytePos.store(ms.reverseDir.load() < 0 ? 0 : ms.lengthBytes, std::memory_order_release);
             } else if (ms.clock.valid.load()) {
-                FreezeClock(ms);
+                ms.playbackBytePos.store(static_cast<QWORD>(ms.rtBlockEnd), std::memory_order_release);
             }
+            ms.clock.valid.store(false, std::memory_order_release);
             ms.state.store(BASS_ACTIVE_STOPPED, std::memory_order_release);
             ms.rtLastState = BASS_ACTIVE_STOPPED;
         };
         if (avail == 0) {
             if (atEnd()) finish();
-            else if (ms.clock.valid.load()) FreezeClock(ms);
+            else if (ms.clock.valid.load()) {
+                // A starved decoder can still have PCM queued at the DAC.
+                // Drain it at the last rate, without advancing beyond that PCM.
+                const double rate = ms.clock.bytesPerSec.load();
+                const double elapsed = (qpcTimestamp - ms.clock.qpcTimestamp.load()) * qpcInvFreq_;
+                const double pos = ms.clock.bytePos.load() + elapsed * rate;
+                const double drained = rate >= 0 ? std::min(pos, ms.rtBlockEnd) : std::max(pos, ms.rtBlockEnd);
+                UpdateCursor(ms, ms.playbackBytePos.load(), drained, rate >= 0);
+            }
             continue;
         }
 
@@ -1828,12 +1805,28 @@ void MixerEngine::MixMusicStreams(float* musL, float* musR, long frames, double 
         double startExactBytes = static_cast<double>(startRingBytes) + ms.fracPos * ms.origBytesPerFrame * tempoR * dirSign;
         if (startExactBytes < 0.0) startExactBytes = 0.0;
 
+        // Anchor latency to this buffer. Stop interpolation at the last
+        // available source frame if disk/decoder stalls cause a short buffer.
+        const double start = startExactBytes - latencySec * bytesPerSec;
+        const double duration = std::min(frames / sampleRate,
+                                         (static_cast<double>(avail) - ms.fracPos) / curFreq);
+        const bool forward = bytesPerSec >= 0.0;
+        const bool wrap = r && r < ms.loopBufferedUntil.load(std::memory_order_acquire) &&
+                          (forward ? startRingBytes < ms.rtBlockStart : startRingBytes > ms.rtBlockStart);
+        ms.rtBlockStart = startRingBytes;
+        ms.rtBlockEnd = std::max(0.0, startExactBytes + duration * bytesPerSec);
         uint32_t seq = ms.clock.seq.load(std::memory_order_relaxed);
         ms.clock.seq.store(seq + 1, std::memory_order_release);
-        ms.clock.bytePos = static_cast<uint64_t>(startExactBytes);
+        if (wrap || (!forward && !r && !ms.playbackBytePos.load())) {
+            // Only the renderer can cross a loop boundary. Reverse decoders
+            // may start at the end without an explicit seek.
+            ms.playbackBytePos.store(startRingBytes, std::memory_order_release);
+        }
+        UpdateCursor(ms, ms.playbackBytePos.load(), start, forward);
+        ms.clock.bytePos = start;
         ms.clock.qpcTimestamp = qpcTimestamp;
         ms.clock.bytesPerSec = bytesPerSec;
-        ms.clock.generation = aGen;
+        ms.clock.durationSec = duration;
         ms.clock.valid = true;
         ms.clock.seq.store(seq + 2, std::memory_order_release);
 
@@ -1946,8 +1939,10 @@ void MixerEngine::Render(float* outL, float* outR, long frames, double sampleRat
         frames = static_cast<long>(scratchMusL_.size());
     }
 
-    lastRenderSampleRate_.store(sampleRate, std::memory_order_relaxed);
-    lastOutputLatencySamples_.store(outputLatencySamples, std::memory_order_relaxed);
+    double latencySec = settings_.latencyCompensationMs.load(std::memory_order_relaxed) * 0.001;
+    if (settings_.autoCompensateLatency.load(std::memory_order_relaxed) && outputLatencySamples > 0) {
+        latencySec += static_cast<double>(outputLatencySamples) / sampleRate;
+    }
 
     memset(scratchMusL_.data(), 0, static_cast<size_t>(frames) * sizeof(float));
     memset(scratchMusR_.data(), 0, static_cast<size_t>(frames) * sizeof(float));
@@ -1961,7 +1956,7 @@ void MixerEngine::Render(float* outL, float* outR, long frames, double sampleRat
     {
         RenderAccess device(playbackGate_);
         if (device.acquired && !IsGlobalPaused()) {
-            MixMusicStreams(scratchMusL_.data(), scratchMusR_.data(), frames, sampleRate, qpcTimestamp, resamplerQuality, activeStreams);
+            MixMusicStreams(scratchMusL_.data(), scratchMusR_.data(), frames, sampleRate, qpcTimestamp, latencySec, resamplerQuality, activeStreams);
             MixSampleVoices(scratchSfxL_.data(), scratchSfxR_.data(), frames, sampleRate, resamplerQuality, activeVoices);
         }
     }

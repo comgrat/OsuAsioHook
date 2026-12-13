@@ -105,6 +105,14 @@ DWORD WINAPI ReadMono(DWORD, void* dst, DWORD request) {
 }
 DWORD WINAPI MonoState(DWORD) { return stalled || remaining ? BASS_ACTIVE_PLAYING : BASS_ACTIVE_STOPPED; }
 DWORD WINAPI RejectFlags(DWORD, DWORD, DWORD) { return static_cast<DWORD>(-1); }
+DWORD WINAPI AcceptFlags(DWORD, DWORD flags, DWORD mask) { return flags & mask; }
+DWORD WINAPI ReadReverse(DWORD, void* dst, DWORD request) {
+    const DWORD bytes = static_cast<DWORD>(std::min<QWORD>(decodedBytes, request & ~BASS_DATA_FLOAT));
+    if (!bytes) return static_cast<DWORD>(-1);
+    std::fill_n(static_cast<float*>(dst), bytes / sizeof(float), 0.125f);
+    decodedBytes -= bytes;
+    return bytes;
+}
 
 void CheckStreamBoundaries() {
     osuasio::BassApi api{};
@@ -180,6 +188,110 @@ void CheckStreamBoundaries() {
 }
 
 namespace osuasio {
+struct MixerClockFixture {
+    static void Run() {
+        BassApi api{};
+        api.ChannelGetInfo = MonoInfo;
+        api.ChannelSeconds2Bytes = MonoBytes;
+        api.ChannelGetData = ReadMono;
+        api.ChannelGetLength = MonoLength;
+        api.ChannelGetPosition = StreamPosition;
+        api.ChannelSetPosition = SeekMono;
+        api.ChannelIsActive = MonoState;
+        api.ChannelFlags = AcceptFlags;
+        MixerEngine mixer;
+        mixer.SetBassApi(&api);
+        LARGE_INTEGER now{}, freq{};
+        QueryPerformanceFrequency(&freq);
+        float l[128]{}, r[128]{};
+        auto render = [&](int ageMs, long latency = 0) {
+            QueryPerformanceCounter(&now);
+            mixer.Render(l, r, 128, 48000, now.QuadPart - ageMs * freq.QuadPart / 1000, latency);
+        };
+        auto position = [&] { return mixer.StreamGetPosition(1, BASS_POS_BYTE); };
+        const QWORD block = sizeof(l);
+        const QWORD target = MonoBytes(1, 0.5);
+        stalled = false;
+        remaining = decodedBytes = rewinds = 0;
+        loopFrames = 48000;
+        mixer.RegisterMusicStream(1, 0, false, false, 0);
+        mixer.StreamSetPosition(1, target, BASS_POS_BYTE);
+        mixer.StreamPlay(1, FALSE);
+        auto& stream = *mixer.LookupStream(1);
+        render(0);
+        render(0);
+        // Hold the writer mid-publication for the entire read, deterministically.
+        stream.clock.seq.fetch_add(1);
+        const QWORD busy = position();
+        stream.clock.seq.fetch_add(1);
+        Check(busy >= target + block && busy <= target + 2 * block,
+              "A busy clock returns current audio even before the first position query");
+        const QWORD last = position();
+        stream.clock.seq.fetch_add(1);
+        Check(position() >= last && last > target, "A busy clock never returns the earlier seek target");
+        stream.clock.seq.fetch_add(1);
+        render(80);
+        const QWORD late = position();
+        Check(late >= target + 2 * block && late <= target + 3 * block,
+              "A late callback cannot extrapolate through unrendered audio");
+        render(0, 960);
+        Check(position() >= late, "Increasing output latency cannot rewind continuous playback");
+
+        // Starve the decoder after consuming all prefetched frames, then feed it again.
+        stalled = true;
+        for (int n = 0; n < 32 && mixer.StreamGetData(1, nullptr, BASS_DATA_AVAILABLE); ++n) render(80, 960);
+        render(0, 960);
+        const QWORD frozen = position();
+        Check(mixer.StreamIsActive(1) == BASS_ACTIVE_STALLED && frozen == position() &&
+              frozen == decodedBytes, "An input stall freezes at the end of rendered PCM");
+        stalled = false;
+        mixer.PrefillStreamLocked(stream, 1024);
+        render(0);
+        Check(position() >= frozen && position() <= frozen + block,
+              "Resuming a starved stream preserves its position");
+        // Only a partial buffer is available. Simulate a delayed callback.
+        stream.writeIdx.store(stream.readIdx.load() + 16);
+        render(80);
+        Check(position() == frozen + block + 16 * sizeof(float),
+              "A short callback only advances through the available frames");
+        mixer.StreamSetPosition(1, block, BASS_POS_BYTE);
+        Check(position() == block, "An explicit backward seek resets the clock");
+        render(0, 960);
+        Check(position() >= block, "Compensation cannot rewind past the new seek target");
+        mixer.StreamPlay(1, TRUE);
+        Check(position() == 0, "Restart clears the previous clock");
+        mixer.UnregisterMusicStream(1);
+
+        loopFrames = remaining = 256;
+        decodedBytes = rewinds = 0;
+        mixer.RegisterMusicStream(1, BASS_SAMPLE_LOOP, false, false, 0);
+        mixer.StreamPlay(1, FALSE);
+        render(-100);
+        render(-100);
+        const QWORD tail = position();
+        mixer.StreamFlags(1, 0, BASS_SAMPLE_LOOP);
+        render(-100);
+        Check(tail == block && position() == 0, "A queued loop can wrap after looping is disabled");
+        mixer.StreamFlags(1, BASS_SAMPLE_LOOP, BASS_SAMPLE_LOOP);
+        mixer.StreamSetPosition(1, target, BASS_POS_BYTE);
+        render(0, 960);
+        Check(position() == target, "Looping streams respect latency until a real wrap");
+        mixer.UnregisterMusicStream(1);
+
+        api.ChannelGetData = ReadReverse;
+        mixer.RegisterMusicStream(1, 0, false, true, 0);
+        mixer.StreamSetPosition(1, target, BASS_POS_BYTE);
+        mixer.StreamPlay(1, FALSE);
+        render(0, 960);
+        Check(position() == target, "Reverse compensation cannot move past the seek point");
+        render(2);
+        const QWORD reverse = position();
+        render(2);
+        Check(reverse < target - block && reverse >= target - 2 * block && position() < reverse,
+              "Reverse playback moves backward across successive buffers");
+    }
+};
+
 struct AsioBoundaryFixture {
     static void Run() {
         IASIOVtbl table{};
@@ -240,6 +352,7 @@ struct AsioBoundaryFixture {
 int main() {
     CheckMultichannelDecode();
     CheckStreamBoundaries();
+    osuasio::MixerClockFixture::Run();
     osuasio::AsioBoundaryFixture::Run();
     return failures ? 1 : 0;
 }

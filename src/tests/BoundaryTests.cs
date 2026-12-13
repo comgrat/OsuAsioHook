@@ -18,6 +18,27 @@ namespace OsuAsioSelfTest
         [DllImport("bass.dll", CallingConvention = CallingConvention.StdCall)]
         static extern uint BASS_StreamPutData(uint handle, short[] buffer, uint length);
 
+        // A single bad sample between two good ones is invisible to a sleep-and-poll test.
+        static void CheckContinuousClock(uint music, int milliseconds)
+        {
+            var timer = System.Diagnostics.Stopwatch.StartNew();
+            ulong previous = 0, worst = 0;
+            int errors = 0;
+            do
+            {
+                for (int i = 0; i < 256; ++i)
+                {
+                    ulong pos = BASS_ChannelGetPosition(music, 0);
+                    if (pos == ulong.MaxValue) { ++errors; continue; }
+                    if (pos < previous) worst = Math.Max(worst, previous - pos);
+                    previous = pos;
+                }
+            } while (timer.ElapsedMilliseconds < milliseconds);
+            Assert(worst == 0 && errors == 0 && previous > 0,
+                "Continuous forward playback never reports an earlier position",
+                string.Format("max regression={0} bytes, errors={1}", worst, errors));
+        }
+
         static void CheckDevicePlayback(uint music, uint sample)
         {
             uint voice = BASS_SampleGetChannel(sample, false);

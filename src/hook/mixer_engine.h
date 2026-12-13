@@ -204,6 +204,7 @@ public:
     MixerTelemetry GetTelemetry();
 
 private:
+    friend struct MixerClockFixture;
     struct SampleVoice {
         std::atomic<uint32_t> handle{0};
         std::atomic<uint32_t> state{BASS_ACTIVE_STOPPED}; // STOPPED=0, PLAYING=1, PAUSED=3
@@ -243,10 +244,10 @@ private:
 
     struct ClockSnapshot {
         std::atomic<uint32_t> seq{0}; // even = stable, odd = writing
-        std::atomic<uint64_t> bytePos{0};
+        std::atomic<double> bytePos{0.0}; // Latency-compensated position at buffer start
+        std::atomic<double> durationSec{0.0};
         std::atomic<int64_t> qpcTimestamp{0};
         std::atomic<double> bytesPerSec{176400.0};
-        std::atomic<uint32_t> generation{0};
         std::atomic<bool> valid{false};
     };
 
@@ -286,8 +287,10 @@ private:
         std::atomic<uint32_t> activeGen{1};
         std::atomic<uint64_t> writeIdx{0};
         std::atomic<uint64_t> readIdx{0};
+        std::atomic<uint64_t> loopBufferedUntil{0};
         std::atomic<bool> eofReached{false};
-        std::atomic<uint64_t> seekBytePos{0};
+        // Current audible cursor, including when a snapshot is mid-publication.
+        std::atomic<uint64_t> playbackBytePos{0};
 
         // Ring buffers (allocated once on slot activation / reused)
         std::vector<float> ringL;
@@ -305,6 +308,8 @@ private:
 
         // RT-audio-thread-only interpolation state
         double fracPos = 0.0;
+        double rtBlockEnd = 0.0;
+        uint64_t rtBlockStart = 0;
         float curGainL = 0.0f;
         float curGainR = 0.0f;
         float fadeOutGain = 0.0f;
@@ -322,13 +327,15 @@ private:
     static DWORD WINAPI DecoderThreadProc(LPVOID param);
     void RunDecoderLoop();
     bool PrefillStreamLocked(MusicStream& ms, size_t maxFramesToDecode);
+    static QWORD UpdateCursor(MusicStream& ms, QWORD previous, double bytes, bool forward);
+    QWORD ReadClock(MusicStream& ms);
     void FreezeClock(MusicStream& ms);
     void ReclaimRetiredAssets();
 
     SampleVoice* LookupVoice(HCHANNEL ch);
     MusicStream* LookupStream(HSTREAM h);
     void MixSampleVoices(float* sfxL, float* sfxR, long frames, double sampleRate, int resamplerQuality, int32_t& outActiveCount);
-    void MixMusicStreams(float* musL, float* musR, long frames, double sampleRate, int64_t qpcTimestamp, int resamplerQuality, int32_t& outActiveCount);
+    void MixMusicStreams(float* musL, float* musR, long frames, double sampleRate, int64_t qpcTimestamp, double latencySec, int resamplerQuality, int32_t& outActiveCount);
 
     const BassApi* bass_ = nullptr;
     MixerRuntimeSettings settings_{};
@@ -355,8 +362,6 @@ private:
     std::atomic<bool> globalPaused_{false};
 
     std::atomic<uint64_t> renderEpoch_{0};
-    std::atomic<double> lastRenderSampleRate_{44100.0};
-    std::atomic<long> lastOutputLatencySamples_{256};
     double qpcInvFreq_ = 0.0;
 
     // Test tone state (RT thread only except trigger atomic)

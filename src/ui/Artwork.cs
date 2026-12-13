@@ -7,7 +7,7 @@ namespace OsuAsioControl
 {
     internal static class Artwork
     {
-        // Rasterize only on startup and theme changes. Telemetry and control updates never need to rescale the illustration.
+        // Rasterize only on startup and theme changes.
         internal static Bitmap Create(Theme ui, Size size)
         {
             var canvas = new Bitmap(size.Width, size.Height);
@@ -23,11 +23,13 @@ namespace OsuAsioControl
                 {
                     g.DrawLine(pen, 348, 0, 348, Theme.Height);
                     g.DrawLine(pen, 380, 75, 968, 75);
+                    g.DrawLine(pen, 380, 297, 968, 297);
+                    g.DrawLine(pen, 380, 388, 968, 388);
                     g.DrawLine(pen, 870, 26, 870, 48);
                 }
                 Theme.Glyph(g, Symbol.Headphones, 379, 103, 24, ui.Dark ? ui.Rose : Theme.Pink);
-                Theme.Glyph(g, Symbol.Folder, 30, 450, 17, ui.Muted);
-                Theme.Glyph(g, Symbol.Info, 380, 527, 17, ui.Muted);
+                Theme.Glyph(g, Symbol.Folder, 380, 351, 17, ui.Muted);
+                Theme.Glyph(g, Symbol.Info, 380, 429, 17, ui.Muted);
                 using (var border = new Pen(Color.FromArgb(36, ui.Ink)))
                     g.DrawRectangle(border, 0, 0, Theme.Width - 1, Theme.Height - 1);
             }

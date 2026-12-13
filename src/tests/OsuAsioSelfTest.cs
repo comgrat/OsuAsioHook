@@ -300,7 +300,8 @@ namespace OsuAsioSelfTest
             Assert(BASS_ChannelPlay(tempo, false), "BASS_ChannelPlay(tempo)");
             Assert(BASS_ChannelIsActive(tempo) == 1, "Tempo stream active == PLAYING");
 
-            Thread.Sleep(260);
+            if (useMock) CheckContinuousClock(tempo, 260);
+            else Thread.Sleep(260);
             double t1 = BASS_ChannelBytes2Seconds(tempo, BASS_ChannelGetPosition(tempo, 0));
             Assert(t1 > 0.12 && t1 < 0.40, "1.0x QPC clock position advances accurately", string.Format("t1={0:0.000}s", t1));
 
