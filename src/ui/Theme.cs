@@ -8,12 +8,12 @@ namespace OsuAsioControl
     // One palette per window. Custom controls keep this reference when the theme changes.
     internal sealed class Theme
     {
-        internal const int Width = 1000, Height = 568;
-        internal static readonly Color Monitor = Color.FromArgb(42, 38, 56);
+        internal const int Width = 1000, Height = 488;
+        internal static readonly Color Plum = Color.FromArgb(42, 38, 56);
         internal static readonly Color Pink = Color.FromArgb(242, 66, 132);
         internal bool Dark;
         internal Color Surface { get { return Dark ? Color.FromArgb(26, 24, 35) : Color.White; } }
-        internal Color Ink { get { return Dark ? Color.FromArgb(248, 245, 253) : Monitor; } }
+        internal Color Ink { get { return Dark ? Color.FromArgb(248, 245, 253) : Plum; } }
         internal Color Muted { get { return Dark ? Color.FromArgb(193, 187, 209) : Color.FromArgb(106, 101, 122); } }
         internal Color Rose { get { return Dark ? Color.FromArgb(255, 137, 186) : Color.FromArgb(198, 34, 99); } }
         internal Color Blush { get { return Dark ? Color.FromArgb(71, 40, 63) : Color.FromArgb(255, 236, 244); } }
@@ -114,9 +114,6 @@ namespace OsuAsioControl
                     case Symbol.Play:
                         g.FillPolygon(b, new[] { new Point(6, 2), new Point(22, 12), new Point(6, 22) });
                         break;
-                    case Symbol.Arrow:
-                        g.DrawLines(p, new[] { new Point(9, 5), new Point(16, 12), new Point(9, 19) });
-                        break;
                     case Symbol.Folder:
                         g.DrawPolygon(p, new[] { new Point(2, 5), new Point(9, 5), new Point(12, 8),
                             new Point(22, 8), new Point(22, 20), new Point(2, 20) });
@@ -133,21 +130,14 @@ namespace OsuAsioControl
                     case Symbol.Minus:
                         g.DrawLine(p, 4, 12, 20, 12);
                         break;
-                    case Symbol.Wave:
-                        for (int i = 0; i < 5; i++)
-                        {
-                            int dy = i == 2 ? 10 : i % 2 == 0 ? 3 : 6;
-                            g.DrawLine(p, 2 + 5 * i, 12 - dy, 2 + 5 * i, 12 + dy);
-                        }
-                        break;
                 }
             }
             g.Restore(state);
         }
     }
 
-    internal enum Symbol { Headphones, Refresh, Moon, Sun, Panel, Note, Check, Play, Arrow, Folder, Info, Close, Minus, Wave }
-    internal enum ButtonStyle { Plain, Outline, Apply, Launch, Monitor }
+    internal enum Symbol { Headphones, Refresh, Moon, Sun, Panel, Note, Check, Play, Folder, Info, Close, Minus }
+    internal enum ButtonStyle { Plain, Outline, Apply, Launch }
 
     internal sealed class ActionButton : Button
     {
@@ -179,29 +169,23 @@ namespace OsuAsioControl
             var g = e.Graphics;
             bool hot = Enabled && _hover;
             bool launch = _style == ButtonStyle.Launch;
-            bool monitor = _style == ButtonStyle.Monitor;
             bool apply = _style == ButtonStyle.Apply;
             bool outline = _style == ButtonStyle.Outline;
             bool themeButton = Icon == Symbol.Moon || Icon == Symbol.Sun;
-            g.Clear(monitor ? Theme.Monitor : _ui.Surface);
+            g.Clear(_ui.Surface);
             g.SmoothingMode = SmoothingMode.AntiAlias;
             Color fg = hot ? _ui.Rose : outline ? _ui.Ink : _ui.Muted;
             Color border = outline ? _ui.Line : Color.Empty;
             Color bg = hot ? _ui.Blush : _ui.Surface;
-            if (monitor)
+            if (apply)
             {
-                fg = Color.FromArgb(220, 214, 236);
-                bg = hot ? Color.FromArgb(70, 62, 88) : Theme.Monitor;
-            }
-            else if (apply)
-            {
-                fg = _ui.Dark ? Theme.Monitor : Color.White;
+                fg = _ui.Dark ? Theme.Plum : Color.White;
                 bg = _ui.Dark ? (hot ? Color.FromArgb(255, 173, 206) : _ui.Rose)
-                    : (hot ? Color.FromArgb(70, 62, 88) : Theme.Monitor);
+                    : (hot ? Color.FromArgb(70, 62, 88) : Theme.Plum);
             }
             else if (launch) fg = Color.White;
             else if (themeButton) fg = _ui.Dark ? _ui.Amber : _ui.Rose;
-            if (!Enabled) { fg = Color.FromArgb(153, 149, 165); bg = monitor ? Theme.Monitor : _ui.Field; }
+            if (!Enabled) { fg = Color.FromArgb(153, 149, 165); bg = _ui.Field; }
 
             float s = _ui.Scale;
             float w = Width / s, h = Height / s;

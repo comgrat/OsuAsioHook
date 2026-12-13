@@ -11,10 +11,9 @@ namespace OsuAsioControl
         private readonly ToolTip _tips = new ToolTip { InitialDelay = 450, AutoPopDelay = 12000 };
         private Control _status;
         private ComboBox _cmbDriver, _cmbSampleRate, _cmbBufferSize;
-        private Label _lblDriverCaps, _lblAutoTarget, _lblFooterStatus;
+        private Label _lblAutoTarget, _lblFooterStatus;
         private Toggle _chkAutoWatch;
         private ActionButton _btnTheme, _btnLaunch, _btnTestChime, _btnDriverPanel;
-        private OutputMonitor _monitor;
 
         private void InitWindow(float scale)
         {
@@ -47,7 +46,7 @@ namespace OsuAsioControl
             _ipc.SaveDarkMode(_cfg.DarkMode);
         }
 
-        // Repaint the existing controls, keeping live telemetry and uncommitted device choices intact.
+        // Repaint the existing controls, keeping uncommitted device choices intact.
         private void ApplyTheme()
         {
             _ui.Dark = _cfg.DarkMode;
@@ -85,29 +84,15 @@ namespace OsuAsioControl
             base.WndProc(ref m);
             if (m.Msg != 0x84 || m.Result != (IntPtr)1 || _ui == null) return; // WM_NCHITTEST, HTCLIENT
             var cursor = PointToClient(new Point(m.LParam.ToInt32()));
-            if (cursor.Y < _ui.Px(75) || (cursor.X < _ui.Px(348) && cursor.Y < _ui.Px(404)))
+            if (cursor.Y < _ui.Px(75) || (cursor.X < _ui.Px(348) && cursor.Y < _ui.Px(406)))
                 m.Result = (IntPtr)2; // HTCAPTION
         }
 
         private void BuildLayout()
         {
             SuspendLayout();
-            _chkAutoWatch = new Toggle(_ui)
-            {
-                Text = "自动连接 osu!", Bounds = _ui.Rect(30, 407, 288, 36), Font = _ui.Font(16, true)
-            };
-            _tips.SetToolTip(_chkAutoWatch, "从桌面或快捷方式打开 osu! 时，自动连接 ASIO。");
-            Controls.Add(_chkAutoWatch);
-            _chkAutoWatch.CheckedChanged += (s, e) =>
-            {
-                if (_suppressEvents) return;
-                _cfg.AutoWatchProcess = _chkAutoWatch.Checked;
-                _ipc.SaveIni(_cfg);
-                SetFooter(_cfg.AutoWatchProcess ? "已开启自动连接，可以照常打开 osu!。" : "自动连接已关闭，可使用左侧按钮手动启动或连接。");
-            };
-            _lblAutoTarget = Caption("", 54, 445, 265, 26, 13);
             _btnLaunch = ButtonAt("启动 osu!stable", Symbol.Play, ButtonStyle.Launch,
-                27, 484, 294, 60, OnLaunchClick);
+                27, 408, 294, 60, OnLaunchClick);
 
             Caption("音频控制台", 378, 14, 145, 46, 24, true);
             _status = new Control { Bounds = _ui.Rect(524, 23, 101, 29), Font = _ui.Font(13, true),
@@ -120,8 +105,11 @@ namespace OsuAsioControl
             ButtonAt("", Symbol.Close, ButtonStyle.Plain, 932, 17, 40, 38, (s, e) => Close(), "关闭");
 
             Caption("ASIO 设备", 412, 96, 160, 38, 18, true);
-            ButtonAt("刷新", Symbol.Refresh, ButtonStyle.Plain, 771, 98, 81, 34,
-                (s, e) => { PopulateDrivers(); QueryCapsAsync(); }, "重新扫描 ASIO 驱动");
+            ButtonAt("刷新", Symbol.Refresh, ButtonStyle.Plain, 771, 98, 81, 34, (s, e) =>
+            {
+                PopulateDrivers();
+                SetFooter(_cmbDriver.Items.Count > 1 ? "已刷新 ASIO 设备列表。" : "未找到可用的 32 位 ASIO 驱动。");
+            }, "重新扫描 ASIO 驱动");
             _btnDriverPanel = ButtonAt("驱动面板", Symbol.Panel, ButtonStyle.Plain,
                 859, 98, 116, 34, OnDriverPanelClick);
             _cmbDriver = Dropdown("ASIO 设备", 380, 143, 588, false);
@@ -131,7 +119,6 @@ namespace OsuAsioControl
                 if (_suppressEvents) return;
                 ReadUiToConfig();
                 _ipc.SaveIni(_cfg);
-                QueryCapsAsync();
             };
             Caption("采样率", 381, 202, 270, 24, 14);
             Caption("缓冲大小（采样）", 687, 202, 278, 24, 14);
@@ -142,16 +129,27 @@ namespace OsuAsioControl
             _cmbBufferSize.Items.AddRange(new object[] { "硬件最小值", "驱动推荐值",
                 "8", "16", "24", "32", "48", "64", "96", "128", "192", "256", "512" });
             _tips.SetToolTip(_cmbBufferSize, "选择预设或输入 4 到 4096 之间的采样数。");
-            _lblDriverCaps = Caption("正在读取驱动信息…", 382, 296, 347, 28, 13);
-            _btnTestChime = ButtonAt("试音", Symbol.Note, ButtonStyle.Outline, 741, 290, 92, 40,
-                OnTestChimeClick, "通过 ASIO 播放一段测试音");
-            ButtonAt("应用设置", Symbol.Check, ButtonStyle.Apply, 844, 290, 124, 40,
-                OnApplyAsioClick, "保存设备设置，已连接时会重启 ASIO 音频流。");
 
-            _monitor = new OutputMonitor(_ui, (s, e) => _ipc.SendCommand(SharedIpcClient.CmdResetXruns));
-            _tips.SetToolTip(_monitor.ResetButton, "清零 XRuns（音频中断次数）");
-            Controls.Add(_monitor);
-            _lblFooterStatus = Caption("请在 osu! 游戏内调整音量和全局偏移。", 405, 519, 564, 33, 13);
+            _chkAutoWatch = new Toggle(_ui)
+            {
+                Text = "自动连接 osu!", Bounds = _ui.Rect(382, 310, 586, 36), Font = _ui.Font(16, true)
+            };
+            _tips.SetToolTip(_chkAutoWatch, "从桌面或快捷方式打开 osu! 时，自动连接 ASIO。");
+            Controls.Add(_chkAutoWatch);
+            _chkAutoWatch.CheckedChanged += (s, e) =>
+            {
+                if (_suppressEvents) return;
+                _cfg.AutoWatchProcess = _chkAutoWatch.Checked;
+                _ipc.SaveIni(_cfg);
+                SetFooter(_cfg.AutoWatchProcess ? "已开启自动连接，可以照常打开 osu!。" : "自动连接已关闭，可使用左侧按钮手动启动或连接。");
+            };
+            _lblAutoTarget = Caption("", 405, 346, 563, 26, 13);
+
+            _lblFooterStatus = Caption("请在 osu! 游戏内调整音量和全局偏移。", 405, 411, 302, 52, 13);
+            _btnTestChime = ButtonAt("试音", Symbol.Note, ButtonStyle.Outline, 721, 414, 100, 46,
+                OnTestChimeClick, "通过 ASIO 播放一段测试音");
+            ButtonAt("应用设置", Symbol.Check, ButtonStyle.Apply, 833, 414, 135, 46,
+                OnApplyAsioClick, "保存设备设置，已连接时会重启 ASIO 音频流。");
             ApplyTheme();
             ResumeLayout(false);
         }

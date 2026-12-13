@@ -20,7 +20,6 @@ namespace OsuAsioControl
         private bool _isHookAlive;
         private bool _isAsioRunning;
 
-        private int _capsRequest;
         private string _lastNotice;
 
         public MainForm()
@@ -51,7 +50,6 @@ namespace OsuAsioControl
             {
                 OnPollTick(this, EventArgs.Empty);
                 _pollTimer.Start();
-                if (!_isAsioRunning) QueryCapsAsync();
             };
         }
 
@@ -100,41 +98,6 @@ namespace OsuAsioControl
             }
             _cmbDriver.SelectedIndex = matchIdx;
             _suppressEvents = false;
-        }
-
-        private async void QueryCapsAsync()
-        {
-            int request = ++_capsRequest;
-            if (_isAsioRunning)
-            {
-                SetCaps("当前正在输出，应用设置后切换设备。");
-                return;
-            }
-            string drv = _cmbDriver.SelectedIndex <= 0 ? "" : _cmbDriver.SelectedItem.ToString();
-            SetCaps("正在读取驱动信息…");
-            DriverCapsResult caps = await Task.Run(() => AsioRegistry.QueryDriverCaps(drv));
-            if (IsDisposed || request != _capsRequest || _isAsioRunning) return;
-            if (!caps.Valid)
-            {
-                SetCaps("驱动不可用，请检查设备连接或刷新列表。", caps.ErrorMsg);
-                return;
-            }
-
-            SetCaps(BufferRange(caps.MinBuf, caps.MaxBuf, caps.PrefBuf),
-                string.Format("{0}  ·  {1:0} Hz  ·  步长 {2}", caps.ActiveDriverName, caps.SampleRate, caps.Granularity));
-        }
-
-        private static string BufferRange(int min, int max, int preferred)
-        {
-            if (min <= 0 || max < min) return "缓冲大小由驱动决定";
-            return min == max ? "固定缓冲  " + min + " 采样，可在驱动面板调整"
-                : string.Format("缓冲范围  {0} – {1}  ·  推荐 {2}", min, max, preferred);
-        }
-
-        private void SetCaps(string summary, string detail = null)
-        {
-            _lblDriverCaps.Text = summary;
-            _tips.SetToolTip(_lblDriverCaps, string.IsNullOrEmpty(detail) ? summary : detail);
         }
 
         private void UpdateAutoTargetLabel()
@@ -210,7 +173,6 @@ namespace OsuAsioControl
             _btnDriverPanel.Enabled = true;
             _btnTestChime.Enabled = true;
 
-            _monitor.ShowProbe(res);
             if (res.Success)
             {
                 SetFooter("试音成功，输出设备为 " + res.ActiveDriverName + "。");
@@ -240,7 +202,6 @@ namespace OsuAsioControl
             _btnTestChime.Enabled = true;
             _btnDriverPanel.Enabled = true;
             SetFooter(opened ? "驱动面板已关闭。" : "未能打开驱动面板，请检查驱动是否可用。");
-            QueryCapsAsync();
         }
 
         private void OnLaunchClick(object sender, EventArgs e)
@@ -321,24 +282,15 @@ namespace OsuAsioControl
             }
 
             bool disconnected = _isHookAlive && !alive;
-            bool wasRunning = _isAsioRunning;
             RenderState(st, alive, alive || OsuInjector.FindRunningOsuPid() != 0);
             if (disconnected)
                 SetFooter("游戏已断开，可以重新启动 osu!。");
-            if (disconnected || (wasRunning && !_isAsioRunning))
-                QueryCapsAsync();
         }
 
         private unsafe void RenderState(OsuAsioSharedState st, bool alive, bool gameOpen)
         {
-            bool wasRunning = _isAsioRunning;
             _isHookAlive = alive;
             _isAsioRunning = alive && st.asioRunning != 0;
-            if (!wasRunning && _isAsioRunning)
-            {
-                ++_capsRequest;
-                SetCaps(BufferRange(st.minBufferSize, st.maxBufferSize, st.preferredDriverBufSize));
-            }
             bool failed = alive && !_isAsioRunning && st.asioErrorCode != 0;
             string status = _isAsioRunning ? "正在输出" : failed ? "设备异常" : alive ? "连接中" : gameOpen ? "等待连接" :
                 _cfg.AutoWatchProcess ? "等待游戏" : "手动模式";
@@ -349,7 +301,6 @@ namespace OsuAsioControl
             }
             _btnLaunch.Icon = alive ? Symbol.Check : Symbol.Play;
             _btnLaunch.Text = alive ? "osu! 已连接" : gameOpen ? "连接 osu!stable" : "启动 osu!stable";
-            _monitor.UpdateState(st, _isAsioRunning);
 
             string error = alive ? SharedIpcClient.ReadFixedString(st.lastErrorMsg, 256) : "";
             if (!string.IsNullOrEmpty(error) && error != _lastNotice) SetFooter("ASIO 提示  " + error);
