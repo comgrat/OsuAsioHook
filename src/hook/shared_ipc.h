@@ -3,10 +3,10 @@
 #include <stdint.h>
 
 static constexpr uint32_t OSU_ASIO_IPC_MAGIC = 0x4F534148u; // "OSAH"
-static constexpr uint32_t OSU_ASIO_IPC_VERSION = 1u;
+static constexpr uint32_t OSU_ASIO_IPC_VERSION = 2u;
 
-static constexpr const wchar_t* OSU_ASIO_SHM_NAME = L"Local\\OsuAsioBridge_SharedState_V1";
-static constexpr const wchar_t* OSU_ASIO_CMD_EVENT = L"Local\\OsuAsioBridge_CmdEvent_V1";
+static constexpr const wchar_t* OSU_ASIO_SHM_NAME = L"Local\\OsuAsioBridge_SharedState_V2";
+static constexpr const wchar_t* OSU_ASIO_CMD_EVENT = L"Local\\OsuAsioBridge_CmdEvent_V2";
 
 // Command flags from UI -> Hook
 static constexpr uint32_t CMD_OPEN_CONTROL_PANEL = 1u << 0;
@@ -35,6 +35,7 @@ struct OsuAsioSharedState {
     int32_t resamplerQuality;        // 0 = linear, 1 = 4-pt cubic Hermite
     int32_t useTimeInfoSync;         // 1 = use ASIO bufferSwitchTimeInfo when available
     int32_t outputChannelOffset;     // 0 = outputs 0 & 1 (stereo pair index * 2)
+    int32_t nativeMusic;             // Next attach: leave BGM on the game's BASS output
 
     // --- Live Telemetry (written by OsuAsioHook.dll) ---
     volatile uint32_t telemetrySeq;
@@ -42,6 +43,7 @@ struct OsuAsioSharedState {
     volatile uint32_t osuPid;            // PID of hooked osu!.exe
     volatile uint32_t asioRunning;       // 1 when ASIO started and streaming
     volatile int32_t asioErrorCode;      // 0 = OK, else ASIOError / HRESULT
+    int32_t activeNativeMusic;           // Route chosen before installing the hooks
 
     char activeDriverName[128];
     char lastErrorMsg[256];

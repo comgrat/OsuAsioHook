@@ -1,12 +1,14 @@
 param(
     [switch]$RunTest,
     [string]$OutputDirectory,
-    [string]$BassDirectory
+    [string]$BassDirectory,
+    [string]$ZigPath,
+    [switch]$SkipHardware
 )
 
 $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $MyInvocation.MyCommand.Path
-$zig = Join-Path $root ".toolchain\zig-windows-x86_64-0.14.0\zig.exe"
+$zig = if ($ZigPath) { $ZigPath } else { Join-Path $root ".toolchain\zig-windows-x86_64-0.14.0\zig.exe" }
 $csc = "C:\Windows\Microsoft.NET\Framework\v4.0.30319\csc.exe"
 $bin = if ($OutputDirectory) { [IO.Path]::GetFullPath($OutputDirectory) } else { Join-Path $root "bin" }
 
@@ -67,7 +69,9 @@ if ($RunTest) {
     $testExe = Join-Path $bin "OsuAsioSelfTest.exe"
     $pathArgs = @()
     if ($BassDirectory) { $pathArgs += "--bass-dir=$BassDirectory" }
-    foreach ($mode in "--mock", "--mockmin", "--mock16", "--hardware", "--hotattach") {
+    $modes = @("--mock", "--mockmin", "--mock16", "--split", "--split-hotattach")
+    if (!$SkipHardware) { $modes += @("--split-hardware", "--hardware", "--hotattach") }
+    foreach ($mode in $modes) {
         Write-Host "Running $mode integration tests..." -ForegroundColor Yellow
         & $testExe $mode @pathArgs
         if ($LASTEXITCODE -ne 0) { throw "$mode self-test failed (exit $LASTEXITCODE)" }

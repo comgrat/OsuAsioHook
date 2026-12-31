@@ -28,12 +28,14 @@ namespace OsuAsioControl
         public int resamplerQuality;
         public int useTimeInfoSync;
         public int outputChannelOffset;
+        public int nativeMusic;
 
         public uint telemetrySeq;
         public uint hookAttached;
         public uint osuPid;
         public uint asioRunning;
         public int asioErrorCode;
+        public int activeNativeMusic;
 
         public fixed byte activeDriverName[128];
         public fixed byte lastErrorMsg[256];
@@ -82,6 +84,7 @@ namespace OsuAsioControl
         public int SampleRate = 0;
         public int BufferSize = -1; // -1 = Hardware Minimum, 0 = Driver Preferred, >0 = Exact samples
         public int OutputChannelOffset = 0;
+        public bool NativeMusic = true;
         public float MasterVolume = 1.0f;
         public float MusicVolumeTrim = 1.0f;
         public float HitsoundVolumeTrim = 1.0f;
@@ -94,9 +97,9 @@ namespace OsuAsioControl
     public class SharedIpcClient : IDisposable
     {
         public const uint Magic = 0x4F534148u;
-        public const uint Version = 1u;
-        public const string ShmName = @"Local\OsuAsioBridge_SharedState_V1";
-        public const string EventName = @"Local\OsuAsioBridge_CmdEvent_V1";
+        public const uint Version = 2u;
+        public const string ShmName = @"Local\OsuAsioBridge_SharedState_V2";
+        public const string EventName = @"Local\OsuAsioBridge_CmdEvent_V2";
 
         public const uint CmdOpenControlPanel = 1u << 0;
         public const uint CmdReinitAsio = 1u << 1;
@@ -132,6 +135,7 @@ namespace OsuAsioControl
                 {
                     magic = Magic,
                     version = Version,
+                    nativeMusic = 1,
                     masterVolume = 1.0f,
                     musicVolumeTrim = 1.0f,
                     hitsoundVolumeTrim = 1.0f,
@@ -170,6 +174,7 @@ namespace OsuAsioControl
                 st->preferredSampleRate = cfg.SampleRate;
                 st->preferredBufferSize = cfg.BufferSize;
                 st->outputChannelOffset = cfg.OutputChannelOffset;
+                st->nativeMusic = cfg.NativeMusic ? 1 : 0;
                 st->masterVolume = cfg.MasterVolume;
                 st->musicVolumeTrim = cfg.MusicVolumeTrim;
                 st->hitsoundVolumeTrim = cfg.HitsoundVolumeTrim;
@@ -226,6 +231,7 @@ namespace OsuAsioControl
             cfg.SampleRate = ReadIniInt("ASIO", "SampleRate", 0);
             cfg.BufferSize = ReadIniInt("ASIO", "BufferSize", -1);
             cfg.OutputChannelOffset = ReadIniInt("ASIO", "OutputChannelOffset", 0);
+            cfg.NativeMusic = ReadIniInt("Audio", "NativeMusic", 1) != 0;
             // osu! controls volume and manual offset. Ignore old panel gains and offsets.
             // SaveIni writes these defaults back for native readers of the same file.
             cfg.AutoCompensateLatency = ReadIniInt("Audio", "AutoCompensateLatency", 1) != 0;
@@ -249,6 +255,7 @@ namespace OsuAsioControl
             WritePrivateProfileStringA("ASIO", "SampleRate", cfg.SampleRate.ToString(inv), _iniPath);
             WritePrivateProfileStringA("ASIO", "BufferSize", cfg.BufferSize.ToString(inv), _iniPath);
             WritePrivateProfileStringA("ASIO", "OutputChannelOffset", cfg.OutputChannelOffset.ToString(inv), _iniPath);
+            WritePrivateProfileStringA("Audio", "NativeMusic", cfg.NativeMusic ? "1" : "0", _iniPath);
             WritePrivateProfileStringA("Audio", "MasterVolume", cfg.MasterVolume.ToString("0.000", inv), _iniPath);
             WritePrivateProfileStringA("Audio", "MusicVolumeTrim", cfg.MusicVolumeTrim.ToString("0.000", inv), _iniPath);
             WritePrivateProfileStringA("Audio", "HitsoundVolumeTrim", cfg.HitsoundVolumeTrim.ToString("0.000", inv), _iniPath);

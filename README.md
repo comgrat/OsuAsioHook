@@ -2,25 +2,39 @@
 
 适用于 Windows 上的 `osu!stable`（`osu!.exe 1.3.3.8` / `bass.dll 2.4.15.2` / `bass_fx.dll 2.4`）。32 位原生音频引擎通过 Windows COM `IASIO` 接口与声卡或 USB DAC 通信，无需改写游戏文件。
 
-> **旧版用户请升级到 v1.1.1。** v1.1.0 在连续播放时可能把当前位置误报为曲首或上次定位点。v1.1.1 修复了这一时钟错误。升级前请先关闭控制面板，再完全退出 osu!，确保游戏卸载旧版 DLL。
+> **v1.2.0 默认让 BGM 使用游戏输出，打击音效走 ASIO。** 升级前请先关闭旧控制面板并完全退出 osu!。新面板使用 IPC v2，不能与旧版 DLL 混用。
 >
 > 自动化测试覆盖了音频时钟和混音器，无法验证游戏中的血量、判定或成绩。请遵守 [osu! 公平游玩规则](https://osu.ppy.sh/wiki/zh/Rules)，建议仅离线使用。遇到时间或血量异常时，请停用插件，关闭面板后重启游戏，避免提交受影响的成绩。
 
-## 下载与使用
+## 使用方法
 
-1. 从 [GitHub Releases](https://github.com/comgrat/OsuAsioHook/releases/latest) 下载 Windows x86 压缩包，完整解压到新目录，再运行 `OsuAsioControl.exe`。请让控制面板和 `OsuAsioHook.dll` 保持同一版本。
+1. 从 [GitHub Releases](https://github.com/comgrat/OsuAsioHook/releases/latest) 下载 Windows x86 压缩包，完整解压到新目录，再运行 `OsuAsioControl.exe`。请让面板和同目录的 `OsuAsioHook.dll` 保持同一版本。
 2. 在右侧 **ASIO 设备** 中选择 32 位驱动。自动选择会优先尝试独立 USB 声卡。选择采样率和缓冲大小，点击 **应用设置**。缓冲大小也可手动输入 4 到 4096 之间的采样数。
 3. 点击 **试音** 确认所选设备能正常出声。需要调整声卡参数时，点击 **驱动面板**。
-4. v1.1.1 发布包随附的 `config.ini` 默认关闭 **自动连接 osu!**，可用左侧按钮手动启动或连接。自行编译、删除配置或沿用旧设置时，自动连接可能已开启，请先检查右侧开关。
-5. 在 osu! 内调整音量和全局偏移。面板忽略旧配置中的额外增益和手动时钟偏移，保留自动延迟补偿、柔限幅器与重采样的原有设置。
+4. 保持 **BGM 使用游戏输出** 开启，用左侧按钮启动或连接 osu!stable。发布包默认关闭 **自动连接 osu!**，自行编译或沿用旧设置时请先检查此开关。面板会跳过带有 `osu!.runtimeconfig.json` 的 lazer 安装目录。
+5. 在 osu! 内为音乐选择 Windows 播放设备，调整音量和全局偏移。建议离线用同一张谱面分别测试两个明显不同的偏移值，再做微调。不要把 ASIO 缓冲时长直接当成游戏偏移量。
 6. 点击右上角的月亮切换到深色模式，点击太阳恢复浅色。面板会记住选择。切换主题不会重启音频流或应用正在编辑的设备设置。
 
-![浅色模式预览，设备信息为模拟值](docs/control-panel.png)
-![深色模式预览，设备信息为模拟值](docs/control-panel-dark.png)
+| 深色模式 | 浅色模式 |
+| --- | --- |
+| ![深色模式](docs/control-panel-dark.png) | ![浅色模式](docs/control-panel.png) |
 
-## 架构设计：为什么解决了常见社区 ASIO Hook 的音效 Bug？
+### 音频分流
 
-本工具采用 **「保留原版 BASS 解码 + 原生无锁 Float32 混音 + 直连 COM ASIO」** 混合架构，彻底消除社区工具（如 `AsioHookForOsu` / `bassmix` 魔改 / 外部 Hitsound 播放器）的典型缺陷：
+| BGM 使用游戏输出 | 音乐和播放位置 | 打击音、滑条和界面音效 |
+| --- | --- | --- |
+| 开启（默认） | 原生 BASS，使用游戏内选择的设备 | ASIO |
+| 关闭 | 原版 ASIO 混音器和补偿时钟 | ASIO |
+
+开关对应 `config.ini` 的 `[Audio]` 项 `NativeMusic=1` 或 `0`。连接时确定模式，**切换后须完全退出并重启 osu!**。在分流模式下，点击“应用设置”只重启 ASIO，不重置正在播放的音乐。
+
+分流按 BASS 通道类型区分。所有 Stream（包括选歌预览、Tempo 和 Reverse）直接交给游戏创建和播放，Sample 通道由 ASIO 混音。热连接时保留原来的设备和正在播放的音乐，已经开始播放的原生音效可自然结束。ASIO 延迟补偿只作用于全 ASIO 模式的音乐时钟。
+
+如果声卡不支持 Windows 播放和 ASIO 同时使用，可在游戏中为 BGM 选择其他输出，或关闭分流后重启。ASIO 打开失败时，面板会报告设备异常，新申请的音效通道暂由 BASS 播放。选择可用驱动并点击“应用设置”即可重试。
+
+## 全 ASIO 模式的音频处理
+
+关闭 **BGM 使用游戏输出** 后，BASS 负责解码，插件负责音乐时钟、混音和 ASIO 输出。
 
 1. **保留原版 `bass.dll` (No-Sound 设备 0) & `bass_fx.dll` 解码器**
    - 完整保留 `BASS_CONFIG_MP3_OLDGAPS = 1` 与 `BASS_CONFIG_MF_DISABLE = 1`，保证新老谱面的 MP3 帧头偏移与原版 `osu!stable` 逐采样一致。
@@ -39,9 +53,11 @@
 
 ## 构建与回归测试
 
-源码构建需要 Windows、.NET Framework 的 32 位 C# 编译器，以及 Zig 0.14.0。将 Windows x86_64 版 Zig 解压到项目的 `.toolchain\zig-windows-x86_64-0.14.0\`，确保该目录内有 `zig.exe` 和 `lib\`。
+源码构建需要 Windows、.NET Framework 的 32 位 C# 编译器，以及 Zig 0.14.0。将 Windows x86_64 版 Zig 解压到项目的 `.toolchain\zig-windows-x86_64-0.14.0\`，或用 `-ZigPath` 指定现有的 `zig.exe`。
 
-在项目目录运行 `.\build.ps1 -RunTest` 会重新编译 DLL、控制面板和测试程序，再依次运行原生边界测试、三种模拟时钟、真实 ASIO 设备和自测进程内的热挂载测试。真实设备测试会播放短测试音。编译或测试失败时，脚本会报告失败步骤并返回错误。
+在项目目录运行 `.\build.ps1 -RunTest` 会编译 DLL、控制面板和测试程序，执行原生边界、三种模拟时钟、分流启动与热挂载、真实设备测试。添加 `-SkipHardware` 可跳过真实 ASIO 测试。分流测试仍需可用的 Windows 默认播放设备，使用静音音乐检查播放、定位、暂停和设备切换。
+
+单独运行 `OsuAsioSelfTest.exe --split-hardware --bass-dir="D:\Games\osu!"` 可静音验证 Windows 和实际 ASIO 驱动能否同时工作。它沿用驱动当前采样率。全 ASIO 的 `--hardware` 测试会播放短测试音。所有集成测试均在自测进程中执行，不启动游戏。
 
 测试程序默认在输出目录、输出目录的上两级目录和当前目录查找一对 32 位 `bass.dll` 与 `bass_fx.dll`。如果游戏装在其他位置，使用 `-BassDirectory` 指定目录。可以用 `-OutputDirectory` 指向新的空目录验证干净构建。
 

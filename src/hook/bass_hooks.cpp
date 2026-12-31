@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <type_traits>
 
 namespace osuasio {
 
@@ -12,7 +13,12 @@ namespace {
 static thread_local int tls_virtualError = -999; // -999 => delegate to real BASS_ErrorGetCode
 
 static inline void ClearVirtualError() { tls_virtualError = -999; }
-static inline void SetVirtualError(int err) { tls_virtualError = err; }
+static inline void SetVirtualError(int err) {
+    // In split mode the next call may be a completely unhooked BASS export.
+    // Never hide its error behind a previous successful virtual voice operation.
+    if (err == BASS_OK && HookController::Instance().NativeMusic()) ClearVirtualError();
+    else tls_virtualError = err;
+}
 
 // Detour slots
 struct HookTable {
@@ -123,12 +129,14 @@ static HMODULE WINAPI Hook_LoadLibraryW(LPCWSTR lpLibFileName) {
 static BOOL WINAPI Hook_BASS_Init(int device, DWORD freq, DWORD flags, HWND win, const void* dsguid) {
     auto& ctl = HookController::Instance();
     if (tls_internalBassDepth > 0) return ctl.RealBass().Init(device, freq, flags, win, dsguid);
+    if (ctl.NativeMusic()) return ctl.NativeInit(device, freq, flags, win, dsguid);
     return ctl.VirtualInit(device, freq, flags, win, dsguid);
 }
 
 static BOOL WINAPI Hook_BASS_Free(void) {
     auto& ctl = HookController::Instance();
     if (tls_internalBassDepth > 0) return ctl.RealBass().Free();
+    if (ctl.NativeMusic()) return ctl.NativeFree();
     return ctl.VirtualFree();
 }
 
@@ -161,6 +169,8 @@ static BOOL WINAPI Hook_BASS_SetConfig(DWORD option, DWORD value) {
     if (tls_internalBassDepth > 0) return ctl.RealBass().SetConfig(option, value);
     ClearVirtualError();
 
+    ScopedInternalBassCall guard;
+    if (!ctl.RealBass().SetConfig(option, value)) return FALSE;
     if (option == BASS_CONFIG_GVOL_SAMPLE) {
         float v = static_cast<float>(std::min<DWORD>(value, 10000)) / 10000.0f;
         ctl.Mixer().Settings().bassGVolSample.store(v, std::memory_order_release);
@@ -168,9 +178,7 @@ static BOOL WINAPI Hook_BASS_SetConfig(DWORD option, DWORD value) {
         float v = static_cast<float>(std::min<DWORD>(value, 10000)) / 10000.0f;
         ctl.Mixer().Settings().bassGVolStream.store(v, std::memory_order_release);
     }
-    // Always forward to real BASS so BASS_CONFIG_MP3_OLDGAPS (68) and BASS_CONFIG_MF_DISABLE (40) apply!
-    ScopedInternalBassCall guard;
-    return ctl.RealBass().SetConfig(option, value);
+    return TRUE;
 }
 
 static DWORD WINAPI Hook_BASS_GetConfig(DWORD option) {
@@ -193,11 +201,22 @@ static int WINAPI Hook_BASS_ErrorGetCode(void) {
     return ctl.RealBass().ErrorGetCode();
 }
 
+// Mirror transport changes to the sample mixer only if the native device accepted them.
+static BOOL ControlDevice(HookController& ctl, BOOL (WINAPI *operation)()) {
+    if (ctl.NativeMusic()) {
+        ClearVirtualError();
+        ScopedInternalBassCall guard;
+        return operation();
+    }
+    if (!ctl.IsBassInitialized()) { SetVirtualError(BASS_ERROR_INIT); return FALSE; }
+    SetVirtualError(BASS_OK);
+    return TRUE;
+}
+
 static BOOL WINAPI Hook_BASS_Start(void) {
     auto& ctl = HookController::Instance();
     if (tls_internalBassDepth > 0) return ctl.RealBass().Start();
-    if (!ctl.IsBassInitialized()) { SetVirtualError(BASS_ERROR_INIT); return FALSE; }
-    SetVirtualError(BASS_OK);
+    if (!ControlDevice(ctl, ctl.RealBass().Start)) return FALSE;
     ctl.Mixer().SetGlobalPaused(false);
     return TRUE;
 }
@@ -205,17 +224,15 @@ static BOOL WINAPI Hook_BASS_Start(void) {
 static BOOL WINAPI Hook_BASS_Stop(void) {
     auto& ctl = HookController::Instance();
     if (tls_internalBassDepth > 0) return ctl.RealBass().Stop();
-    if (!ctl.IsBassInitialized()) { SetVirtualError(BASS_ERROR_INIT); return FALSE; }
+    if (!ControlDevice(ctl, ctl.RealBass().Stop)) return FALSE;
     ctl.Mixer().StopAllChannels();
-    SetVirtualError(BASS_OK);
     return TRUE;
 }
 
 static BOOL WINAPI Hook_BASS_Pause(void) {
     auto& ctl = HookController::Instance();
     if (tls_internalBassDepth > 0) return ctl.RealBass().Pause();
-    if (!ctl.IsBassInitialized()) { SetVirtualError(BASS_ERROR_INIT); return FALSE; }
-    SetVirtualError(BASS_OK);
+    if (!ControlDevice(ctl, ctl.RealBass().Pause)) return FALSE;
     ctl.Mixer().SetGlobalPaused(true);
     return TRUE;
 }
@@ -236,6 +253,11 @@ static BOOL WINAPI Hook_BASS_SetVolume(float volume) {
     auto& ctl = HookController::Instance();
     if (tls_internalBassDepth > 0) return ctl.RealBass().SetVolume(volume);
     if (!std::isfinite(volume)) { SetVirtualError(BASS_ERROR_ILLPARAM); return FALSE; }
+    if (ctl.NativeMusic()) {
+        ClearVirtualError();
+        ScopedInternalBassCall guard;
+        if (!ctl.RealBass().SetVolume(volume)) return FALSE;
+    }
     if (volume < 0.0f) volume = 0.0f;
     if (volume > 1.0f) volume = 1.0f;
     ctl.Mixer().Settings().bassGlobalVolume.store(volume, std::memory_order_release);
@@ -357,7 +379,7 @@ static HSAMPLE WINAPI Hook_BASS_SampleLoad(BOOL mem, const void* file, QWORD off
         ScopedInternalBassCall guard;
         h = ctl.RealBass().SampleLoad(mem, file, offset, length, max, flags);
     }
-    if (h) {
+    if (h && ctl.UseAsioSamples()) {
         ctl.Mixer().RegisterOrUpdateSample(h);
     }
     return h;
@@ -373,7 +395,7 @@ static HSAMPLE WINAPI Hook_BASS_SampleCreate(DWORD length, DWORD freq, DWORD cha
         ScopedInternalBassCall guard;
         h = ctl.RealBass().SampleCreate(length, freq, chans, max, flags);
     }
-    if (h) {
+    if (h && ctl.UseAsioSamples()) {
         ctl.Mixer().RegisterOrUpdateSample(h);
     }
     return h;
@@ -390,7 +412,8 @@ static BOOL WINAPI Hook_BASS_SampleSetData(HSAMPLE handle, const void* buffer) {
         ok = ctl.RealBass().SampleSetData(handle, buffer);
     }
     if (ok) {
-        ctl.Mixer().RegisterOrUpdateSample(handle);
+        if (ctl.UseAsioSamples()) ctl.Mixer().RegisterOrUpdateSample(handle);
+        else ctl.Mixer().UnregisterSample(handle);
     }
     return ok;
 }
@@ -408,6 +431,12 @@ static BOOL WINAPI Hook_BASS_SampleFree(HSAMPLE handle) {
 static HCHANNEL WINAPI Hook_BASS_SampleGetChannel(HSAMPLE handle, BOOL onlynew) {
     auto& ctl = HookController::Instance();
     if (tls_internalBassDepth > 0) return ctl.RealBass().SampleGetChannel(handle, onlynew);
+    // Preserve hitsounds if the selected ASIO driver cannot share the BASS device.
+    if (!ctl.UseAsioSamples()) {
+        ClearVirtualError();
+        ScopedInternalBassCall guard;
+        return ctl.RealBass().SampleGetChannel(handle, onlynew);
+    }
 
     HCHANNEL ch = ctl.Mixer().AcquireSampleChannel(handle, onlynew);
     if (!ch) {
@@ -422,6 +451,12 @@ static BOOL WINAPI Hook_BASS_SampleStop(HSAMPLE handle) {
     auto& ctl = HookController::Instance();
     if (tls_internalBassDepth > 0) return ctl.RealBass().SampleStop(handle);
     ctl.Mixer().StopSampleVoices(handle);
+    if (ctl.NativeMusic()) {
+        // A native voice may still be playing from before hot-attach or ASIO recovery.
+        ClearVirtualError();
+        ScopedInternalBassCall guard;
+        return ctl.RealBass().SampleStop(handle);
+    }
     SetVirtualError(BASS_OK);
     return TRUE;
 }
@@ -647,6 +682,7 @@ static BOOL WINAPI Hook_BASS_ChannelIsSliding(DWORD handle, DWORD attrib) {
     if (ctl.Mixer().IsManagedStream(handle)) {
         return ctl.Mixer().StreamIsSliding(handle, attrib);
     }
+    ClearVirtualError();
     ScopedInternalBassCall guard;
     return ctl.RealBass().ChannelIsSliding(handle, attrib);
 }
@@ -755,17 +791,18 @@ static BOOL WINAPI Hook_BASS_ChannelSetDevice(DWORD handle, DWORD device) {
     }
     ClearVirtualError();
     ScopedInternalBassCall guard;
-    return ctl.RealBass().ChannelSetDevice(handle, 0);
+    return ctl.RealBass().ChannelSetDevice(handle, ctl.NativeMusic() ? device : 0);
 }
 
 static DWORD WINAPI Hook_BASS_ChannelGetDevice(DWORD handle) {
     auto& ctl = HookController::Instance();
     if (tls_internalBassDepth > 0) return ctl.RealBass().ChannelGetDevice(handle);
 
-    if (MixerEngine::IsVirtualSampleChannel(handle) || ctl.Mixer().IsManagedStream(handle)) {
-        return ctl.VirtualGetDevice();
-    }
+    ClearVirtualError();
     ScopedInternalBassCall guard;
+    if (MixerEngine::IsVirtualSampleChannel(handle) || ctl.Mixer().IsManagedStream(handle)) {
+        return ctl.NativeMusic() ? ctl.RealBass().GetDevice() : ctl.VirtualGetDevice();
+    }
     return ctl.RealBass().ChannelGetDevice(handle);
 }
 
@@ -813,6 +850,13 @@ void HookController::OnProcessAttach(HMODULE selfModule) {
         return;
     }
 
+    // The route determines which exports we intercept. Never change it under live handles.
+    InitSharedMemory();
+    if (shared_) {
+        nativeMusic_ = shared_->nativeMusic != 0;
+        shared_->activeNativeMusic = nativeMusic_;
+    }
+
     // Install lightweight LoadLibrary hooks immediately (safe in DllMain: pure VirtualProtect + memcpy)
     InstallLoaderHooks();
 
@@ -820,11 +864,9 @@ void HookController::OnProcessAttach(HMODULE selfModule) {
     if (HMODULE hb = GetModuleHandleW(L"bass.dll")) {
         TryHookBassModule(hb);
     }
-    if (HMODULE hbfx = GetModuleHandleW(L"bass_fx.dll")) {
-        TryHookBassFxModule(hbfx);
-    }
+    if (!nativeMusic_) TryHookBassFxModule(GetModuleHandleW(L"bass_fx.dll"));
 
-    // Spawn IPC & telemetry thread (handles shared memory, config.ini, UI commands)
+    // Handle pending sample output startup, UI commands and telemetry outside DllMain.
     ipcThread_ = CreateThread(nullptr, 0, IpcThreadProc, this, 0, nullptr);
 }
 
@@ -954,8 +996,12 @@ bool HookController::TryHookBassModule(HMODULE hBass) {
     hBass_ = hBass;
 
     uint32_t count = 0;
-    auto hookFn = [&](x86hook::Detour& d, const char* name, void* repl, auto& origOut) {
+    auto hookFn = [&](x86hook::Detour& d, const char* name, void* repl, auto& origOut, bool intercept = true) {
         void* p = reinterpret_cast<void*>(GetProcAddress(hBass, name));
+        if (!intercept) {
+            origOut = reinterpret_cast<std::remove_reference_t<decltype(origOut)>>(p);
+            return;
+        }
         if (p && x86hook::Install(d, p, repl, reinterpret_cast<void**>(&origOut))) {
             ++count;
         }
@@ -968,24 +1014,26 @@ bool HookController::TryHookBassModule(HMODULE hBass) {
 
     hookFn(g_detours.Init, "BASS_Init", reinterpret_cast<void*>(Hook_BASS_Init), realBass_.Init);
     hookFn(g_detours.Free, "BASS_Free", reinterpret_cast<void*>(Hook_BASS_Free), realBass_.Free);
-    hookFn(g_detours.GetDevice, "BASS_GetDevice", reinterpret_cast<void*>(Hook_BASS_GetDevice), realBass_.GetDevice);
-    hookFn(g_detours.SetDevice, "BASS_SetDevice", reinterpret_cast<void*>(Hook_BASS_SetDevice), realBass_.SetDevice);
-    hookFn(g_detours.GetDeviceInfo, "BASS_GetDeviceInfo", reinterpret_cast<void*>(Hook_BASS_GetDeviceInfo), realBass_.GetDeviceInfo);
-    hookFn(g_detours.GetInfo, "BASS_GetInfo", reinterpret_cast<void*>(Hook_BASS_GetInfo), realBass_.GetInfo);
+    hookFn(g_detours.GetDevice, "BASS_GetDevice", reinterpret_cast<void*>(Hook_BASS_GetDevice), realBass_.GetDevice, !nativeMusic_);
+    hookFn(g_detours.SetDevice, "BASS_SetDevice", reinterpret_cast<void*>(Hook_BASS_SetDevice), realBass_.SetDevice, !nativeMusic_);
+    hookFn(g_detours.GetDeviceInfo, "BASS_GetDeviceInfo", reinterpret_cast<void*>(Hook_BASS_GetDeviceInfo), realBass_.GetDeviceInfo, !nativeMusic_);
+    hookFn(g_detours.GetInfo, "BASS_GetInfo", reinterpret_cast<void*>(Hook_BASS_GetInfo), realBass_.GetInfo, !nativeMusic_);
     hookFn(g_detours.SetConfig, "BASS_SetConfig", reinterpret_cast<void*>(Hook_BASS_SetConfig), realBass_.SetConfig);
     hookFn(g_detours.GetConfig, "BASS_GetConfig", reinterpret_cast<void*>(Hook_BASS_GetConfig), realBass_.GetConfig);
     hookFn(g_detours.ErrorGetCode, "BASS_ErrorGetCode", reinterpret_cast<void*>(Hook_BASS_ErrorGetCode), realBass_.ErrorGetCode);
     hookFn(g_detours.Start, "BASS_Start", reinterpret_cast<void*>(Hook_BASS_Start), realBass_.Start);
     hookFn(g_detours.Stop, "BASS_Stop", reinterpret_cast<void*>(Hook_BASS_Stop), realBass_.Stop);
     hookFn(g_detours.Pause, "BASS_Pause", reinterpret_cast<void*>(Hook_BASS_Pause), realBass_.Pause);
-    hookFn(g_detours.IsStarted, "BASS_IsStarted", reinterpret_cast<void*>(Hook_BASS_IsStarted), realBass_.IsStarted);
-    hookFn(g_detours.GetVolume, "BASS_GetVolume", reinterpret_cast<void*>(Hook_BASS_GetVolume), realBass_.GetVolume);
+    hookFn(g_detours.IsStarted, "BASS_IsStarted", reinterpret_cast<void*>(Hook_BASS_IsStarted), realBass_.IsStarted, !nativeMusic_);
+    hookFn(g_detours.GetVolume, "BASS_GetVolume", reinterpret_cast<void*>(Hook_BASS_GetVolume), realBass_.GetVolume, !nativeMusic_);
     hookFn(g_detours.SetVolume, "BASS_SetVolume", reinterpret_cast<void*>(Hook_BASS_SetVolume), realBass_.SetVolume);
 
-    hookFn(g_detours.StreamCreate, "BASS_StreamCreate", reinterpret_cast<void*>(Hook_BASS_StreamCreate), realBass_.StreamCreate);
-    hookFn(g_detours.StreamCreateFile, "BASS_StreamCreateFile", reinterpret_cast<void*>(Hook_BASS_StreamCreateFile), realBass_.StreamCreateFile);
-    hookFn(g_detours.StreamCreateFileUser, "BASS_StreamCreateFileUser", reinterpret_cast<void*>(Hook_BASS_StreamCreateFileUser), realBass_.StreamCreateFileUser);
-    hookFn(g_detours.StreamFree, "BASS_StreamFree", reinterpret_cast<void*>(Hook_BASS_StreamFree), realBass_.StreamFree);
+    if (!nativeMusic_) {
+        hookFn(g_detours.StreamCreate, "BASS_StreamCreate", reinterpret_cast<void*>(Hook_BASS_StreamCreate), realBass_.StreamCreate);
+        hookFn(g_detours.StreamCreateFile, "BASS_StreamCreateFile", reinterpret_cast<void*>(Hook_BASS_StreamCreateFile), realBass_.StreamCreateFile);
+        hookFn(g_detours.StreamCreateFileUser, "BASS_StreamCreateFileUser", reinterpret_cast<void*>(Hook_BASS_StreamCreateFileUser), realBass_.StreamCreateFileUser);
+        hookFn(g_detours.StreamFree, "BASS_StreamFree", reinterpret_cast<void*>(Hook_BASS_StreamFree), realBass_.StreamFree);
+    }
 
     hookFn(g_detours.SampleLoad, "BASS_SampleLoad", reinterpret_cast<void*>(Hook_BASS_SampleLoad), realBass_.SampleLoad);
     hookFn(g_detours.SampleCreate, "BASS_SampleCreate", reinterpret_cast<void*>(Hook_BASS_SampleCreate), realBass_.SampleCreate);
@@ -1018,13 +1066,16 @@ bool HookController::TryHookBassModule(HMODULE hBass) {
     hookedBassCount_.store(count, std::memory_order_release);
 
     // Detect hot-attach into an already-running osu!.exe where BASS was already initialized on WASAPI/DSound.
-    // Arm hotAttachPendingReinit_ so osu!'s built-in device poller cleanly migrates music & samples to ASIO within <1s!
+    // Only the full-ASIO route needs osu!'s device poller to migrate the music.
     if (!bassInitialized_.load(std::memory_order_acquire) && realBass_.GetDevice) {
         ScopedInternalBassCall guard;
         DWORD existingDev = realBass_.GetDevice();
         if (existingDev != static_cast<DWORD>(-1) && existingDev != 0) {
             BASS_DEVICEINFO oldInfo{};
-            if (realBass_.GetDeviceInfo && realBass_.GetDeviceInfo(existingDev, &oldInfo)) {
+            if (nativeMusic_) {
+                // Start only the sample output on the IPC thread, outside the loader lock.
+                sampleStartPending_.store(true, std::memory_order_release);
+            } else if (realBass_.GetDeviceInfo && realBass_.GetDeviceInfo(existingDev, &oldInfo)) {
                 EnterCriticalSection(&devCs_);
                 hotAttachOldDevIndex_ = existingDev;
                 hotAttachOldDevName_ = oldInfo.name ? oldInfo.name : "";
@@ -1040,7 +1091,7 @@ bool HookController::TryHookBassModule(HMODULE hBass) {
 }
 
 bool HookController::TryHookBassFxModule(HMODULE hBassFx) {
-    if (!hBassFx) return false;
+    if (!hBassFx || nativeMusic_) return false;
     EnterCriticalSection(&hookCs_);
     if (hBassFx_ == hBassFx && hookedBassFxCount_.load(std::memory_order_relaxed) > 0) {
         LeaveCriticalSection(&hookCs_);
@@ -1068,6 +1119,55 @@ bool HookController::TryHookBassFxModule(HMODULE hBassFx) {
     hookedBassFxCount_.store(count, std::memory_order_release);
     LeaveCriticalSection(&hookCs_);
     return count > 0;
+}
+
+// ============================================================================
+// Native BASS playback, with ASIO serving only sample channels
+// ============================================================================
+
+// Called with nativeDeviceMutex_ held. On hot-attach BASS is already playing, so
+// take its current settings without changing the device or restarting the song.
+void HookController::StartSampleOutput() {
+    ScopedInternalBassCall guard;
+    float volume = realBass_.GetVolume ? realBass_.GetVolume() : 1.0f;
+    DWORD sampleVolume = realBass_.GetConfig ? realBass_.GetConfig(BASS_CONFIG_GVOL_SAMPLE) : 10000;
+    if (volume >= 0 && volume <= 1) mixer_.Settings().bassGlobalVolume.store(volume);
+    if (sampleVolume <= 10000) mixer_.Settings().bassGVolSample.store(sampleVolume / 10000.0f);
+    mixer_.SetGlobalPaused(realBass_.IsStarted && !realBass_.IsStarted());
+    mixer_.StartThreads();
+    bassInitialized_.store(true, std::memory_order_release);
+    ApplyConfigFromShared(false);
+    // A busy or exclusive ASIO driver must not turn a successful BASS_Init into a failure.
+    if (!asio_.IsRunning()) asio_.Start(CurrentConfig(), RenderBridge, this);
+    PublishTelemetry();
+}
+
+BOOL HookController::NativeInit(int device, DWORD freq, DWORD flags, HWND win, const void* dsguid) {
+    std::lock_guard<std::mutex> lock(nativeDeviceMutex_);
+    ClearVirtualError();
+    ScopedInternalBassCall guard;
+    if (!realBass_.Init(device, freq, flags, win, dsguid)) return FALSE;
+    if (device != 0) {
+        sampleStartPending_.store(false, std::memory_order_release);
+        StartSampleOutput();
+    }
+    return TRUE;
+}
+
+BOOL HookController::NativeFree() {
+    std::lock_guard<std::mutex> lock(nativeDeviceMutex_);
+    ClearVirtualError();
+    ScopedInternalBassCall guard;
+    DWORD device = realBass_.GetDevice();
+    if (!realBass_.Free()) return FALSE;
+    if (device != 0) {
+        sampleStartPending_.store(false, std::memory_order_release);
+        bassInitialized_.store(false, std::memory_order_release);
+        asio_.Stop();
+        mixer_.ResetAllAudio();
+        PublishTelemetry();
+    }
+    return TRUE;
 }
 
 // ============================================================================
@@ -1233,7 +1333,6 @@ BOOL HookController::VirtualInit(int device, DWORD /*freq*/, DWORD /*flags*/, HW
     hotAttachPendingReinit_.store(false, std::memory_order_release);
 
     // Load latest config before initializing ASIO
-    InitSharedMemory();
     ApplyConfigFromShared(false);
     RefreshVirtualDevices();
 
@@ -1325,9 +1424,9 @@ BOOL HookController::VirtualFree() {
 void HookController::LoadConfigFromIni() {
     if (!selfModule_) return;
     wchar_t modPath[MAX_PATH]{};
-    GetModuleFileNameW(selfModule_, modPath, MAX_PATH);
+    if (GetModuleFileNameW(selfModule_, modPath, MAX_PATH) >= MAX_PATH) return;
     wchar_t* slash = wcsrchr(modPath, L'\\');
-    if (!slash) return;
+    if (!slash || slash + 1 - modPath + _countof(L"config.ini") > MAX_PATH) return;
     wcscpy(slash + 1, L"config.ini");
 
     if (GetFileAttributesW(modPath) == INVALID_FILE_ATTRIBUTES) return;
@@ -1362,6 +1461,7 @@ void HookController::LoadConfigFromIni() {
         shared_->preferredSampleRate = sr;
         shared_->preferredBufferSize = bs;
         shared_->outputChannelOffset = chOff;
+        shared_->nativeMusic = GetPrivateProfileIntA("Audio", "NativeMusic", 1, iniPathA);
         shared_->masterVolume = masterVol;
         shared_->musicVolumeTrim = musicTrim;
         shared_->hitsoundVolumeTrim = sfxTrim;
@@ -1375,9 +1475,6 @@ void HookController::LoadConfigFromIni() {
 }
 
 void HookController::InitSharedMemory() {
-    std::lock_guard<std::mutex> guard(ipcInitMutex_);
-    if (shared_) return;
-
     // Each self-test owns its telemetry and command mailbox, including hardware runs.
     wchar_t exe[MAX_PATH]{};
     GetModuleFileNameW(nullptr, exe, MAX_PATH);
@@ -1405,6 +1502,7 @@ void HookController::InitSharedMemory() {
         memset(shared_, 0, sizeof(OsuAsioSharedState));
         shared_->magic = OSU_ASIO_IPC_MAGIC;
         shared_->version = OSU_ASIO_IPC_VERSION;
+        shared_->nativeMusic = 1;
         shared_->masterVolume = 1.0f;
         shared_->musicVolumeTrim = 1.0f;
         shared_->hitsoundVolumeTrim = 1.0f;
@@ -1529,7 +1627,6 @@ DWORD WINAPI HookController::IpcThreadProc(LPVOID param) {
 }
 
 void HookController::RunIpcLoop() {
-    InitSharedMemory();
     ApplyConfigFromShared(false);
 
     while (!shuttingDown_.load(std::memory_order_acquire)) {
@@ -1537,8 +1634,12 @@ void HookController::RunIpcLoop() {
         if (!hBass_) {
             if (HMODULE hb = GetModuleHandleW(L"bass.dll")) TryHookBassModule(hb);
         }
-        if (!hBassFx_) {
+        if (!nativeMusic_ && !hBassFx_) {
             if (HMODULE hfx = GetModuleHandleW(L"bass_fx.dll")) TryHookBassFxModule(hfx);
+        }
+        if (sampleStartPending_.load(std::memory_order_acquire)) {
+            std::lock_guard<std::mutex> lock(nativeDeviceMutex_);
+            if (sampleStartPending_.exchange(false)) StartSampleOutput();
         }
 
         if (shared_) {
@@ -1553,7 +1654,16 @@ void HookController::RunIpcLoop() {
             }
             if (cmds & CMD_REINIT_ASIO) {
                 ApplyConfigFromShared(false);
-                if (asio_.IsRunning() || bassInitialized_.load(std::memory_order_acquire)) {
+                if (nativeMusic_) {
+                    std::lock_guard<std::mutex> lock(nativeDeviceMutex_);
+                    if (IsBassInitialized() && !asio_.Start(CurrentConfig(), RenderBridge, this)) {
+                        // No callbacks will advance these voices. Discard them so old loops
+                        // cannot resume later when new samples have already fallen back to BASS.
+                        const bool paused = mixer_.IsGlobalPaused();
+                        mixer_.StopAllChannels();
+                        mixer_.SetGlobalPaused(paused);
+                    }
+                } else if (asio_.IsRunning() || bassInitialized_.load(std::memory_order_acquire)) {
                     asio_.Restart(CurrentConfig());
                 }
             }

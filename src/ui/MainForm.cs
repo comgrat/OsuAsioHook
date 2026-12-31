@@ -20,6 +20,7 @@ namespace OsuAsioControl
         private bool _isHookAlive;
         private bool _isAsioRunning;
 
+        private const string MusicRestartNotice = "BGM 设置已保存，完全退出并重启 osu! 后生效。";
         private string _lastNotice;
 
         public MainForm()
@@ -110,6 +111,7 @@ namespace OsuAsioControl
         {
             _suppressEvents = true;
             _chkAutoWatch.Checked = _cfg.AutoWatchProcess;
+            _chkNativeMusic.Checked = _cfg.NativeMusic;
             UpdateAutoTargetLabel();
 
             SelectComboByInt(_cmbSampleRate, _cfg.SampleRate);
@@ -135,6 +137,7 @@ namespace OsuAsioControl
         private void ReadUiToConfig()
         {
             _cfg.AutoWatchProcess = _chkAutoWatch.Checked;
+            _cfg.NativeMusic = _chkNativeMusic.Checked;
             _cfg.DriverName = (_cmbDriver.SelectedIndex <= 0) ? "" : _cmbDriver.SelectedItem.ToString();
             _cfg.SampleRate = ParseLeadingInt(_cmbSampleRate.SelectedItem != null ? _cmbSampleRate.SelectedItem.ToString() : "");
             _cfg.BufferSize = ReadBufferSizeFromCombo();
@@ -146,7 +149,8 @@ namespace OsuAsioControl
             _ipc.SaveIni(_cfg);
             _ipc.PushConfig(_cfg, _isHookAlive ? SharedIpcClient.CmdReinitAsio : 0u);
             ApplyBufferSizeToCombo(_cfg.BufferSize);
-            SetFooter(_isHookAlive ? "已发送设置，正在重新启动 ASIO 音频流。" : "设置已保存，下次连接时生效。");
+            SetFooter(MusicRoutePending(_ipc.ReadState()) ? MusicRestartNotice :
+                _isHookAlive ? "已发送设置，正在重新启动 ASIO 音频流。" : "设置已保存，下次连接时生效。");
         }
 
         private async void OnTestChimeClick(object sender, EventArgs e)
@@ -287,11 +291,22 @@ namespace OsuAsioControl
                 SetFooter("游戏已断开，可以重新启动 osu!。");
         }
 
+        private bool MusicRoutePending(OsuAsioSharedState st)
+        {
+            return _isHookAlive && (st.activeNativeMusic != 0) != _cfg.NativeMusic;
+        }
+
         private unsafe void RenderState(OsuAsioSharedState st, bool alive, bool gameOpen)
         {
             _isHookAlive = alive;
             _isAsioRunning = alive && st.asioRunning != 0;
             bool failed = alive && !_isAsioRunning && st.asioErrorCode != 0;
+            if (MusicRoutePending(st))
+                _lblMusicRoute.Text = _cfg.NativeMusic ? "重启 osu! 后，BGM 改用游戏设备" : "重启 osu! 后，BGM 改用 ASIO";
+            else if (failed)
+                _lblMusicRoute.Text = st.activeNativeMusic != 0 ? "ASIO 不可用，音效暂用游戏输出" : "ASIO 设备暂不可用";
+            else
+                _lblMusicRoute.Text = _cfg.NativeMusic ? "仅音效走 ASIO" : "BGM 和音效都走 ASIO";
             string status = _isAsioRunning ? "正在输出" : failed ? "设备异常" : alive ? "连接中" : gameOpen ? "等待连接" :
                 _cfg.AutoWatchProcess ? "等待游戏" : "手动模式";
             if (_status.Text != status)

@@ -145,7 +145,15 @@ namespace OsuAsioControl
         [DllImport("kernel32.dll", SetLastError = true)]
         private static extern bool CloseHandle(IntPtr hObject);
 
-        // Fast native process scan (zero GC allocations per cycle) to locate osu!.exe PID
+        // Both editions are named osu!.exe. The .NET apphost in lazer ships a
+        // runtimeconfig file, while stable uses the desktop .NET Framework.
+        internal static bool IsStablePath(string path)
+        {
+            return File.Exists(path) &&
+                string.Equals(Path.GetFileName(path), "osu!.exe", StringComparison.OrdinalIgnoreCase) &&
+                !File.Exists(Path.ChangeExtension(path, "runtimeconfig.json"));
+        }
+
         public static uint FindRunningOsuPid()
         {
             IntPtr snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
@@ -158,7 +166,8 @@ namespace OsuAsioControl
                 {
                     do
                     {
-                        if (string.Equals(pe.szExeFile, "osu!.exe", StringComparison.OrdinalIgnoreCase))
+                        if (string.Equals(pe.szExeFile, "osu!.exe", StringComparison.OrdinalIgnoreCase) &&
+                            IsStablePath(GetProcessExePath(pe.th32ProcessID)))
                         {
                             return pe.th32ProcessID;
                         }
@@ -225,11 +234,11 @@ namespace OsuAsioControl
             if (livePid != 0)
             {
                 string livePath = GetProcessExePath(livePid);
-                if (!string.IsNullOrEmpty(livePath) && File.Exists(livePath)) return livePath;
+                if (IsStablePath(livePath)) return livePath;
             }
 
             // 2. Previously discovered / saved valid path
-            if (!string.IsNullOrWhiteSpace(savedPath) && File.Exists(savedPath)) return savedPath;
+            if (IsStablePath(savedPath)) return savedPath;
 
             // 3. Windows Registry osu:// protocol handler (set automatically by osu!stable installer)
             string regPath = TryReadOsuPathFromRegistry();
@@ -245,7 +254,7 @@ namespace OsuAsioControl
             };
             foreach (string c in candidates)
             {
-                if (File.Exists(c)) return c;
+                if (IsStablePath(c)) return c;
             }
             return "";
         }
@@ -271,7 +280,7 @@ namespace OsuAsioControl
                             if (k == null) continue;
                             string cmd = k.GetValue("") as string;
                             string parsed = ExtractExeFromCommand(cmd);
-                            if (!string.IsNullOrEmpty(parsed) && File.Exists(parsed)) return parsed;
+                            if (IsStablePath(parsed)) return parsed;
                         }
                     }
                     catch { }

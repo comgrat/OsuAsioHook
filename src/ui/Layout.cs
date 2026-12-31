@@ -11,8 +11,8 @@ namespace OsuAsioControl
         private readonly ToolTip _tips = new ToolTip { InitialDelay = 450, AutoPopDelay = 12000 };
         private Control _status;
         private ComboBox _cmbDriver, _cmbSampleRate, _cmbBufferSize;
-        private Label _lblAutoTarget, _lblFooterStatus;
-        private Toggle _chkAutoWatch;
+        private Label _lblAutoTarget, _lblMusicRoute, _lblFooterStatus;
+        private Toggle _chkAutoWatch, _chkNativeMusic;
         private ActionButton _btnTheme, _btnLaunch, _btnTestChime, _btnDriverPanel;
 
         private void InitWindow(float scale)
@@ -132,7 +132,7 @@ namespace OsuAsioControl
 
             _chkAutoWatch = new Toggle(_ui)
             {
-                Text = "自动连接 osu!", Bounds = _ui.Rect(382, 310, 586, 36), Font = _ui.Font(16, true)
+                Text = "自动连接 osu!", Bounds = _ui.Rect(382, 310, 280, 36), Font = _ui.Font(16, true)
             };
             _tips.SetToolTip(_chkAutoWatch, "从桌面或快捷方式打开 osu! 时，自动连接 ASIO。");
             Controls.Add(_chkAutoWatch);
@@ -143,7 +143,25 @@ namespace OsuAsioControl
                 _ipc.SaveIni(_cfg);
                 SetFooter(_cfg.AutoWatchProcess ? "已开启自动连接，可以照常打开 osu!。" : "自动连接已关闭，可使用左侧按钮手动启动或连接。");
             };
-            _lblAutoTarget = Caption("", 405, 346, 563, 26, 13);
+            _lblAutoTarget = Caption("", 405, 346, 257, 26, 13);
+
+            _chkNativeMusic = new Toggle(_ui)
+            {
+                Text = "BGM 使用游戏输出", Bounds = _ui.Rect(688, 310, 280, 36), Font = _ui.Font(16, true)
+            };
+            _tips.SetToolTip(_chkNativeMusic, "开启后，BGM 使用游戏内的输出设备，音效走 ASIO。关闭后两者都走 ASIO。已连接时需完全退出并重启 osu!。");
+            Controls.Add(_chkNativeMusic);
+            _chkNativeMusic.CheckedChanged += (s, e) =>
+            {
+                if (_suppressEvents) return;
+                _cfg.NativeMusic = _chkNativeMusic.Checked;
+                _ipc.SaveIni(_cfg);
+                // Auto-connect reads the shared config before its completion callback.
+                _ipc.PushConfig(_cfg);
+                SetFooter(MusicRoutePending(_ipc.ReadState()) ? MusicRestartNotice :
+                    _cfg.NativeMusic ? "BGM 使用游戏内的输出设备，音效走 ASIO。" : "BGM 和音效都走 ASIO。");
+            };
+            _lblMusicRoute = Caption("", 686, 346, 282, 26, 13);
 
             _lblFooterStatus = Caption("请在 osu! 游戏内调整音量和全局偏移。", 405, 411, 302, 52, 13);
             _btnTestChime = ButtonAt("试音", Symbol.Note, ButtonStyle.Outline, 721, 414, 100, 46,

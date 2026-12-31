@@ -82,12 +82,14 @@ namespace OsuAsioSelfTest
         [DllImport("bass.dll", CallingConvention = CallingConvention.StdCall)] static extern bool BASS_SampleGetInfo(uint handle, out BASS_SAMPLE info);
         [DllImport("bass.dll", CallingConvention = CallingConvention.StdCall)] static extern bool BASS_SampleGetData(uint handle, short[] buf);
         [DllImport("bass.dll", CallingConvention = CallingConvention.StdCall)] static extern uint BASS_SampleGetChannel(uint handle, bool onlynew);
+        [DllImport("bass.dll", CallingConvention = CallingConvention.StdCall)] static extern bool BASS_SampleStop(uint handle);
         [DllImport("bass.dll", CallingConvention = CallingConvention.StdCall)] static extern bool BASS_SampleFree(uint handle);
 
         [DllImport("bass.dll", CallingConvention = CallingConvention.StdCall)] static extern bool BASS_ChannelPlay(uint handle, bool restart);
         [DllImport("bass.dll", CallingConvention = CallingConvention.StdCall)] static extern bool BASS_ChannelPause(uint handle);
         [DllImport("bass.dll", CallingConvention = CallingConvention.StdCall)] static extern bool BASS_ChannelStop(uint handle);
         [DllImport("bass.dll", CallingConvention = CallingConvention.StdCall)] static extern uint BASS_ChannelIsActive(uint handle);
+        [DllImport("bass.dll", CallingConvention = CallingConvention.StdCall)] static extern uint BASS_ChannelGetDevice(uint handle);
         [DllImport("bass.dll", CallingConvention = CallingConvention.StdCall)] static extern ulong BASS_ChannelGetPosition(uint handle, uint mode);
         [DllImport("bass.dll", CallingConvention = CallingConvention.StdCall)] static extern bool BASS_ChannelSetPosition(uint handle, ulong pos, uint mode);
         [DllImport("bass.dll", CallingConvention = CallingConvention.StdCall)] static extern ulong BASS_ChannelGetLength(uint handle, uint mode);
@@ -137,10 +139,35 @@ namespace OsuAsioSelfTest
             }
         }
 
+        static BASS_FILEPROCS MemoryFile(byte[] songWav)
+        {
+            long streamPos = 0;
+            return new BASS_FILEPROCS
+            {
+                close = (u) => { },
+                length = (u) => (ulong)songWav.Length,
+                read = (buf, len, u) =>
+                {
+                    int avail = (int)Math.Min(len, songWav.Length - streamPos);
+                    if (avail <= 0) return 0;
+                    Marshal.Copy(songWav, (int)streamPos, buf, avail);
+                    streamPos += avail;
+                    return (uint)avail;
+                },
+                seek = (off, u) =>
+                {
+                    if (off > (ulong)songWav.Length) return false;
+                    streamPos = (long)off;
+                    return true;
+                }
+            };
+        }
+
         static int Main(string[] args)
         {
             bool useMock = false;
             bool testHotAttach = false;
+            bool split = false;
             int mockSr = 48000;
             int mockBuf = 128;
             string bassDir = null;
@@ -148,10 +175,16 @@ namespace OsuAsioSelfTest
             {
                 if (a.StartsWith("--bass-dir=", StringComparison.OrdinalIgnoreCase)) bassDir = a.Substring(11);
                 else if (a == "--hardware") continue;
+                else if (a == "--split-hardware") split = true;
                 else if (a == "--mock") useMock = true;
                 else if (a == "--mock16") { useMock = true; mockSr = 192000; mockBuf = 16; }
                 else if (a == "--mockmin") { useMock = true; mockSr = 48000; mockBuf = -1; }
                 else if (a == "--hotattach") { testHotAttach = true; }
+                else if (a == "--split" || a == "--split-hotattach")
+                {
+                    useMock = split = true;
+                    testHotAttach = a == "--split-hotattach";
+                }
             }
             string selfDir = Path.GetDirectoryName(typeof(Program).Assembly.Location);
 
@@ -160,6 +193,26 @@ namespace OsuAsioSelfTest
             if (bassDir == null) { Console.Error.WriteLine("Missing bass.dll or bass_fx.dll. Supply --bass-dir=<osu! directory>."); return 2; }
             bassDir = Path.GetFullPath(bassDir);
 
+            // Select the route before loading the DLL, including in the legacy hardware tests.
+            // Never write the user's config.ini or the running game's IPC map.
+            string suffix = "_" + System.Diagnostics.Process.GetCurrentProcess().Id;
+            using (var client = new SharedIpcClient(Path.Combine(selfDir, "config.ini"),
+                SharedIpcClient.ShmName + suffix, SharedIpcClient.EventName + suffix))
+            {
+                var cfg = useMock ? new UserConfig {
+                    DriverName = "__MOCK_ASIO__", SampleRate = mockSr, BufferSize = mockBuf
+                } : client.LoadIni("");
+                cfg.NativeMusic = split;
+                if (split && !useMock) cfg.SampleRate = 0; // Keep the current rate during the silent hardware test.
+                client.PushConfig(cfg);
+                if (split) return CheckSplitOutput(selfDir, bassDir, testHotAttach, useMock, client, cfg);
+                return CheckAsioOutput(selfDir, bassDir, testHotAttach, useMock, client, cfg);
+            }
+        }
+
+        static int CheckAsioOutput(string selfDir, string bassDir, bool testHotAttach, bool useMock,
+            SharedIpcClient client, UserConfig cfg)
+        {
             if (testHotAttach)
             {
                 Console.WriteLine("=== OsuAsioHook Hot-Attach Auto-Migration Test ===");
@@ -194,20 +247,9 @@ namespace OsuAsioSelfTest
                 return failures == 0 ? 0 : 1;
             }
 
+            int mockSr = cfg.SampleRate, mockBuf = cfg.BufferSize;
             Console.WriteLine("=== OsuAsioHook Real-DLL Integration Test (" +
                 (useMock ? (mockSr + "Hz / buf=" + mockBuf + " Mock Clock") : "Hardware ASIO") + ") ===");
-
-            // If --mock*, pre-populate shared memory config with __MOCK_ASIO__
-            OsuAsioControl.SharedIpcClient mockClient = null;
-            if (useMock)
-            {
-                string suffix = "_" + System.Diagnostics.Process.GetCurrentProcess().Id;
-                mockClient = new OsuAsioControl.SharedIpcClient("", OsuAsioControl.SharedIpcClient.ShmName + suffix,
-                    OsuAsioControl.SharedIpcClient.EventName + suffix);
-                mockClient.PushConfig(new OsuAsioControl.UserConfig {
-                    DriverName = "__MOCK_ASIO__", SampleRate = mockSr, BufferSize = mockBuf
-                });
-            }
 
             // 1. Load OsuAsioHook.dll BEFORE bass.dll (exact startup injection flow!)
             string hookDll = Path.Combine(selfDir, "OsuAsioHook.dll");
@@ -248,9 +290,10 @@ namespace OsuAsioSelfTest
             Assert((binfo.flags & 0x40000u) == 0, "BASS_GetInfo flags does NOT indicate DirectSound fallback");
             Assert(OsuAsio_IsAsioRunning(), "Native ASIO driver is live and streaming!");
 
-            if (mockClient != null)
+            Assert(client.ReadState().activeNativeMusic == 0, "Full ASIO route selected");
+            if (useMock)
             {
-                var actual = mockClient.ReadState();
+                var actual = client.ReadState();
                 Assert(actual.asioRunning != 0 && actual.sampleRate == mockSr &&
                     actual.bufferSize == (mockBuf < 0 ? 8 : mockBuf) && IsMockDriver(actual),
                     "Requested mock backend, sample rate and buffer actually active");
@@ -258,26 +301,7 @@ namespace OsuAsioSelfTest
 
             // 5. Music stream via BASS_StreamCreateFileUser + BASS_FX_TempoCreate + BASS_FX_ReverseCreate
             byte[] songWav = MakeSineWav(4.0, 44100, 440.0, 0.04); // gentle -28dB test tone
-            long streamPos = 0;
-            BASS_FILEPROCS procs = new BASS_FILEPROCS
-            {
-                close = (u) => { },
-                length = (u) => (ulong)songWav.Length,
-                read = (buf, len, u) =>
-                {
-                    int avail = (int)Math.Min(len, songWav.Length - streamPos);
-                    if (avail <= 0) return 0;
-                    Marshal.Copy(songWav, (int)streamPos, buf, avail);
-                    streamPos += avail;
-                    return (uint)avail;
-                },
-                seek = (off, u) =>
-                {
-                    if ((long)off < 0 || (long)off > songWav.Length) return false;
-                    streamPos = (long)off;
-                    return true;
-                }
-            };
+            BASS_FILEPROCS procs = MemoryFile(songWav);
 
             uint dec = BASS_StreamCreateFileUser(0, 0x220000, ref procs, IntPtr.Zero);
             Assert(dec != 0, "BASS_StreamCreateFileUser(DECODE|PRESCAN)", "h=0x" + dec.ToString("X"));
@@ -430,7 +454,6 @@ namespace OsuAsioSelfTest
 
             GC.KeepAlive(procs);
             CheckIpcAndCleanup();
-            if (mockClient != null) mockClient.Dispose();
 
             Console.WriteLine(failures == 0 ? "\nALL INTEGRATION TESTS PASSED (0 FAILURES)!" : "\nFAILED TESTS: " + failures);
             return failures == 0 ? 0 : 1;

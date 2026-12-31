@@ -18,6 +18,144 @@ namespace OsuAsioSelfTest
         [DllImport("bass.dll", CallingConvention = CallingConvention.StdCall)]
         static extern uint BASS_StreamPutData(uint handle, short[] buffer, uint length);
 
+        static unsafe int CheckSplitOutput(string selfDir, string bassDir, bool hotAttach, bool mock,
+            SharedIpcClient client, UserConfig cfg)
+        {
+            Console.WriteLine("=== Native BASS music / " + (mock ? "mock" : "silent hardware") +
+                " ASIO samples (" + (hotAttach ? "hot attach" : "startup") + ") ===");
+            string hook = Path.Combine(selfDir, "OsuAsioHook.dll");
+            if (!hotAttach && LoadLibraryW(hook) == IntPtr.Zero) return 2;
+            if (LoadLibraryW(Path.Combine(bassDir, "bass.dll")) == IntPtr.Zero ||
+                LoadLibraryW(Path.Combine(bassDir, "bass_fx.dll")) == IntPtr.Zero) return 2;
+
+            bool ready = BASS_Init(-1, 44100, 0x1000, IntPtr.Zero, IntPtr.Zero);
+            Assert(ready, "Initialize Windows playback device", "err=" + BASS_ErrorGetCode());
+            if (!ready) return 1;
+            uint device = BASS_GetDevice();
+            BASS_DEVICEINFO original;
+            Assert(device != 0 && device != uint.MaxValue && BASS_GetDeviceInfo(device, out original) &&
+                !Marshal.PtrToStringAnsi(original.name).StartsWith("ASIO: "), "Device list exposes native BASS output");
+
+            // Only silent PCM reaches the real Windows playback device.
+            byte[] silence = MakeSineWav(8, 44100, 0, 0);
+            var file = MemoryFile(silence);
+            uint preview = BASS_StreamCreateFileUser(0, 0, ref file, IntPtr.Zero);
+            Assert(preview != 0 && BASS_ChannelPlay(preview, false), "Play native song preview");
+            byte[] hit = MakeSineWav(0.2, 44100, 880, mock ? 0.08 : 0);
+            uint sample = BASS_SampleLoad(true, hit, 0, (uint)hit.Length, 4, 0x20004); // loop
+            ulong before = BASS_ChannelGetPosition(preview, 0);
+            if (hotAttach)
+            {
+                IntPtr module = IntPtr.Zero;
+                var loader = new Thread(() => { module = LoadLibraryW(hook); });
+                loader.Start();
+                loader.Join();
+                if (module == IntPtr.Zero) return 2;
+            }
+            bool running = SpinWait.SpinUntil(() => client.ReadState().callbackCount > 0 &&
+                IsMockDriver(client.ReadState()) == mock && OsuAsio_IsAsioRunning(), 3000);
+            var backend = client.ReadState();
+            Assert(running && backend.activeNativeMusic == 1 && OsuAsio_GetHookedBassFxCount() == 0,
+                "Split route starts ASIO and leaves BASS_FX untouched",
+                running ? SharedIpcClient.ReadFixedString(backend.activeDriverName, 128) +
+                    ", " + backend.sampleRate + " Hz, " + backend.bufferSize + " samples" :
+                    SharedIpcClient.ReadFixedString(backend.lastErrorMsg, 256));
+            BASS_DEVICEINFO current;
+            Assert(BASS_GetDevice() == device && BASS_GetDeviceInfo(device, out current) && (current.flags & 5) == 5 &&
+                BASS_ChannelGetDevice(preview) == device, "Windows device stays enabled and owns the preview",
+                "device=" + device);
+            Thread.Sleep(180);
+            ulong after = BASS_ChannelGetPosition(preview, 0);
+            Assert(after != ulong.MaxValue && after > before && BASS_ChannelIsActive(preview) == 1,
+                "Preview clock advances through attachment");
+
+            uint voice = BASS_SampleGetChannel(sample, false);
+            bool virtualVoice = (voice & 0xF0000000u) == 0x40000000u;
+            Assert(running && virtualVoice && BASS_ChannelPlay(voice, true),
+                "Sample acquired on ASIO, including samples loaded before attachment");
+            BASS_DEVICEINFO invalid;
+            Assert(!BASS_GetDeviceInfo(uint.MaxValue, out invalid) && BASS_ErrorGetCode() != 0,
+                "Virtual sample success does not mask the next native BASS error");
+            Assert(SpinWait.SpinUntil(() => {
+                var state = client.ReadState();
+                return state.activeSampleVoices == 1 && (mock ? state.sfxPeakL > 0 : state.sfxPeakL == 0) &&
+                    state.activeMusicStreams == 0 &&
+                    state.musicPlaying == 0 && state.musicPeakL == 0 && state.musicPeakR == 0;
+            }, 1000), "ASIO renders samples but no music");
+            Assert(BASS_Pause() && BASS_ChannelIsActive(voice) == 4, "Device pause reaches sample mixer");
+            ulong frozen = BASS_ChannelGetPosition(preview, 0);
+            Thread.Sleep(100);
+            Assert(frozen == BASS_ChannelGetPosition(preview, 0), "Device pause freezes native preview");
+            Assert(BASS_Start() && BASS_ChannelIsActive(voice) == 1 && BASS_ChannelIsActive(preview) == 1,
+                "Device start resumes both outputs");
+            Assert(BASS_SampleStop(sample) && BASS_ChannelIsActive(voice) == 0, "Stop ASIO sample voices");
+            if (mock && !hotAttach) CheckAsioRecovery(client, cfg, device, preview, voice);
+            BASS_SampleFree(sample);
+            BASS_StreamFree(preview);
+            GC.KeepAlive(file);
+
+            // A changed UI preference is for the next process, never an in-place switch.
+            cfg.NativeMusic = false;
+            client.PushConfig(cfg);
+            CheckNativeFx(client, device, silence, false);
+            CheckNativeFx(client, device, silence, true);
+            var actual = client.ReadState();
+            Assert(actual.nativeMusic == 0 && actual.activeNativeMusic == 1, "Live settings preserve the running music route");
+            Assert(BASS_Free() && !OsuAsio_IsAsioRunning(), "Free releases both outputs");
+            return failures == 0 ? 0 : 1;
+        }
+
+        static void CheckAsioRecovery(SharedIpcClient client, UserConfig cfg, uint device, uint preview, uint loop)
+        {
+            ulong before = BASS_ChannelGetPosition(preview, 0);
+            Assert(BASS_ChannelPlay(loop, true), "Loop running before ASIO failure");
+            string driver = cfg.DriverName;
+            cfg.DriverName = "__NO_SUCH_ASIO_DRIVER__";
+            client.PushConfig(cfg, SharedIpcClient.CmdReinitAsio);
+            Assert(SpinWait.SpinUntil(() => client.ReadState().asioErrorCode != 0 && !OsuAsio_IsAsioRunning(), 3000),
+                "Unavailable ASIO driver reported without closing BASS");
+            byte[] silence = MakeSineWav(0.2, 44100, 0, 0);
+            uint sample = BASS_SampleLoad(true, silence, 0, (uint)silence.Length, 4, 4);
+            uint ch = BASS_SampleGetChannel(sample, false);
+            Assert(ch != 0 && (ch & 0xF0000000u) != 0x40000000u && BASS_ChannelGetDevice(ch) == device &&
+                BASS_ChannelPlay(ch, true), "New samples fall back to BASS");
+            cfg.DriverName = driver;
+            client.PushConfig(cfg, SharedIpcClient.CmdReinitAsio);
+            Assert(SpinWait.SpinUntil(() => client.ReadState().asioRunning != 0 && OsuAsio_IsAsioRunning(), 3000),
+                "Restoring the ASIO device restarts the sample mixer");
+            Assert(BASS_ChannelIsActive(loop) == 0, "Old loops do not restart after a failed device switch");
+            uint next = BASS_SampleGetChannel(sample, false);
+            Assert((next & 0xF0000000u) == 0x40000000u && BASS_ChannelPlay(next, true) &&
+                BASS_SampleStop(sample) && BASS_ChannelIsActive(next) == 0 && BASS_ChannelIsActive(ch) == 0,
+                "Recovered sample can use ASIO and stop both sets of voices");
+            BASS_SampleFree(sample);
+            Thread.Sleep(100);
+            Assert(BASS_ChannelGetDevice(preview) == device && BASS_ChannelIsActive(preview) == 1 &&
+                BASS_ChannelGetPosition(preview, 0) > before, "Native preview survives ASIO failure and restart");
+        }
+
+        static void CheckNativeFx(SharedIpcClient client, uint device, byte[] silence, bool reverse)
+        {
+            string name = reverse ? "Reverse" : "Tempo";
+            var file = MemoryFile(silence);
+            uint source = BASS_StreamCreateFileUser(0, 0x220000, ref file, IntPtr.Zero);
+            uint stream = reverse ? BASS_FX_ReverseCreate(source, 1, 0) : BASS_FX_TempoCreate(source, 0);
+            Assert(stream != 0 && BASS_ChannelGetDevice(stream) == device, name + " uses native BASS output");
+            ulong target = BASS_ChannelSeconds2Bytes(stream, 3);
+            Assert(BASS_ChannelSetPosition(stream, target, 0) &&
+                Math.Abs(BASS_ChannelBytes2Seconds(stream, BASS_ChannelGetPosition(stream, 0)) - 3) < 0.05,
+                name + " seeks to the requested position");
+            Assert(BASS_ChannelPlay(stream, false), name + " starts playback");
+            Thread.Sleep(200);
+            ulong pos = BASS_ChannelGetPosition(stream, 0);
+            Assert(pos != ulong.MaxValue && pos != target && client.ReadState().activeMusicStreams == 0,
+                name + " clock advances outside the ASIO mixer");
+            Assert(BASS_ChannelPause(stream) && BASS_ChannelIsActive(stream) == 3, name + " pauses");
+            BASS_StreamFree(stream);
+            BASS_StreamFree(source);
+            GC.KeepAlive(file);
+        }
+
         // A single bad sample between two good ones is invisible to a sleep-and-poll test.
         static void CheckContinuousClock(uint music, int milliseconds)
         {
@@ -177,6 +315,7 @@ namespace OsuAsioSelfTest
                     Assert(!cfg.DarkMode, "Old settings default to light mode");
                     client.PushConfig(cfg);
                     var state = client.ReadState();
+                    Assert(cfg.NativeMusic && state.nativeMusic == 1, "Old settings default to native BGM in the panel and IPC");
                     Assert(state.masterVolume == 1f && state.musicVolumeTrim == 1f &&
                         state.hitsoundVolumeTrim == 1f && state.latencyCompensationMs == 0f,
                         "Legacy panel gains and offset leave in-game settings unchanged");
@@ -193,6 +332,7 @@ namespace OsuAsioSelfTest
                         afterTheme.commandFlags == 0, "Restoring light mode leaves the audio engine alone");
 
                     cfg.DarkMode = true;
+                    cfg.NativeMusic = false;
                     client.SaveIni(cfg);
                     var saved = File.ReadAllLines(path);
                     Assert(Array.IndexOf(saved, "MasterVolume=1.000") >= 0 &&
@@ -201,6 +341,8 @@ namespace OsuAsioSelfTest
                         Array.IndexOf(saved, "LatencyCompensationMs=0.00") >= 0,
                         "INI stores unity gain and zero offset for native readers");
                     var restored = client.LoadIni("");
+                    Assert(!restored.NativeMusic && Array.IndexOf(saved, "NativeMusic=0") >= 0,
+                        "INI can restore full ASIO playback");
                     Assert(restored.DarkMode && restored.BufferSize == 128 && !restored.AutoCompensateLatency &&
                         !restored.EnableSoftLimiter && restored.ResamplerQuality == 0,
                         "Full save preserves theme, ASIO and processing preferences");
